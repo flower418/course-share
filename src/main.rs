@@ -13,6 +13,7 @@ mod haoxue;
 mod http;
 mod media;
 mod onlineroomse;
+mod plaza_refresh;
 mod preview;
 mod replay_table;
 mod share;

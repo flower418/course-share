@@ -422,6 +422,14 @@ impl AppState {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("plaza-detail-refresh")
+                                    .label(if self.plaza_refreshing { "更新中…" } else { "更新回放" })
+                                    .disabled(self.plaza_refreshing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_plaza_course(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("plaza-detail-download-all")
                                     .label("下载全部")
                                     .primary()

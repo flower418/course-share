@@ -35,32 +35,29 @@ impl Http {
     pub fn new(cookie_path: impl Into<PathBuf>) -> Result<Self> {
         let cookie_path = cookie_path.into();
         let jar = CookieJar::load(&cookie_path);
-        let base = || {
-            Client::builder()
-                .user_agent(DEFAULT_UA)
-                .timeout(Duration::from_secs(90))
-                .connect_timeout(Duration::from_secs(15))
-                .gzip(true)
-                .brotli(true)
-                .deflate(true)
-                // PKU hosts and the share backend are intranet endpoints; a
-                // desktop proxy (often a localhost Clash/SOCKS listener) can
-                // reset these connections even when it works for the internet.
-                .no_proxy()
-        };
-        let client = base()
+        let client = base_client()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build HTTP client")?;
-        let download_client = base()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .context("build media HTTP client")?;
+        let download_client = build_download_client()?;
         Ok(Self {
             client,
             download_client,
             jar: Arc::new(Mutex::new(jar)),
             cookie_path,
+        })
+    }
+
+    /// A copy sharing the cookie jar but with its own media client. A blocking
+    /// reqwest client drives all of its requests from one internal runtime
+    /// thread, so heavy segment fan-out is spread over several independent
+    /// clients (like pku-recording's per-thread `requests.Session`).
+    pub fn download_lane(&self) -> Result<Self> {
+        Ok(Self {
+            client: self.client.clone(),
+            download_client: build_download_client()?,
+            jar: self.jar.clone(),
+            cookie_path: self.cookie_path.clone(),
         })
     }
 
@@ -102,7 +99,7 @@ impl Http {
         form: Option<Vec<(String, String)>>,
         extra_headers: &[(&str, &str)],
     ) -> Result<Response> {
-        self.request_with_client(&self.client, method, url, form, extra_headers)
+        self.request_with_client(&self.client, method, url, form, extra_headers, None)
     }
 
     fn request_with_client(
@@ -112,12 +109,16 @@ impl Http {
         url: &str,
         form: Option<Vec<(String, String)>>,
         extra_headers: &[(&str, &str)],
+        timeout: Option<Duration>,
     ) -> Result<Response> {
         let parsed = Url::parse(url).with_context(|| format!("invalid URL {url}"))?;
         let mut request = client
             .request(method.clone(), parsed.clone())
             .header(USER_AGENT, DEFAULT_UA)
             .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.7");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(form) = form {
             request = request.form(&form);
         }
@@ -136,10 +137,6 @@ impl Http {
         })?;
         self.capture_cookies(&parsed, response.headers());
         Ok(response)
-    }
-
-    pub fn get(&self, url: &str) -> Result<Response> {
-        self.request(Method::GET, url, None, &[])
     }
 
     pub fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response> {
@@ -228,15 +225,6 @@ impl Http {
         serde_json::from_str(&text).context("parse JSON response")
     }
 
-    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let response = self.get(url)?;
-        ensure_success(&response, url)?;
-        response
-            .bytes()
-            .map(|bytes| bytes.to_vec())
-            .context("read binary response")
-    }
-
     /// GET a media resource following redirects (segments, keys, init maps,
     /// direct MP4). Login/API calls still use the non-redirecting client so
     /// every Set-Cookie header can be captured.
@@ -245,7 +233,26 @@ impl Http {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<Response> {
-        self.request_with_client(&self.download_client, Method::GET, url, None, headers)
+        self.request_with_client(&self.download_client, Method::GET, url, None, headers, None)
+    }
+
+    /// Like `get_bytes_follow`, but the whole request (connect, headers and
+    /// body) must finish within `timeout`, so a stalled HLS segment is retried
+    /// quickly instead of holding up the download for the client's 90 s.
+    pub fn get_bytes_follow_within(&self, url: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let response = self.request_with_client(
+            &self.download_client,
+            Method::GET,
+            url,
+            None,
+            &[],
+            Some(timeout),
+        )?;
+        ensure_success(&response, url)?;
+        response
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .context("read binary response")
     }
 
     pub fn get_bytes_follow(&self, url: &str) -> Result<Vec<u8>> {
@@ -273,6 +280,27 @@ impl Http {
             let _ = jar.save(&self.cookie_path);
         }
     }
+}
+
+fn base_client() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
+        .user_agent(DEFAULT_UA)
+        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(15))
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        // PKU hosts and the share backend are intranet endpoints; a
+        // desktop proxy (often a localhost Clash/SOCKS listener) can
+        // reset these connections even when it works for the internet.
+        .no_proxy()
+}
+
+fn build_download_client() -> Result<Client> {
+    base_client()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .context("build media HTTP client")
 }
 
 fn snapshot(response: Response, url: Url) -> Result<Fetched> {

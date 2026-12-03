@@ -1,6 +1,6 @@
 use crate::blackboard::Replay;
 use crate::http::Http;
-use crate::media::{self, format_bytes, format_time, sanitize_filename};
+use crate::media::{self, format_bytes, format_time};
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -13,7 +13,68 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
-pub const SEGMENT_CONCURRENCY: usize = 8;
+/// Segment workers per replay. Measured on resourcese.pku.edu.cn, 32 workers
+/// already saturate the link (~25 MB/s) and 96 was no faster; the extra
+/// headroom covers segments that stall and get retried.
+pub const SEGMENT_CONCURRENCY: usize = 48;
+/// Segment requests in flight across *all* replays downloading at once, so
+/// parallel downloads share the link instead of opening hundreds of
+/// connections (which got the client throttled by the server).
+const GLOBAL_SEGMENT_CONNECTIONS: usize = 64;
+/// Independent HTTP clients the segment workers are spread over (each blocking
+/// reqwest client multiplexes its I/O on a single runtime thread).
+const SEGMENT_CLIENT_LANES: usize = 8;
+/// Attempts per segment before the whole replay is failed.
+const SEGMENT_ATTEMPTS: u32 = 5;
+/// Whole-request deadline for one segment (~3 MB). A stalled request used to
+/// hold the download's tail for the client's 90 s timeout; now it is retried.
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Counting semaphore for GLOBAL_SEGMENT_CONNECTIONS.
+struct ConnectionBudget {
+    in_use: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+static CONNECTION_BUDGET: ConnectionBudget = ConnectionBudget {
+    in_use: Mutex::new(0),
+    freed: std::sync::Condvar::new(),
+};
+
+struct ConnectionPermit;
+
+impl ConnectionBudget {
+    /// Waits for a free connection slot; `None` if the download was paused or
+    /// stopped meanwhile.
+    fn acquire(&'static self, control: &DownloadControl) -> Option<ConnectionPermit> {
+        let mut in_use = self.in_use.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if control.aborted() {
+                return None;
+            }
+            if *in_use < GLOBAL_SEGMENT_CONNECTIONS {
+                *in_use += 1;
+                return Some(ConnectionPermit);
+            }
+            in_use = self
+                .freed
+                .wait_timeout(in_use, Duration::from_millis(100))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut in_use = CONNECTION_BUDGET
+            .in_use
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *in_use = in_use.saturating_sub(1);
+        CONNECTION_BUDGET.freed.notify_one();
+    }
+}
 
 /// Shared pause/stop handle for a single download attempt.
 #[derive(Default)]
@@ -164,9 +225,7 @@ pub fn download_network(
         .first()
         .ok_or_else(|| anyhow!("该回放没有可用媒体地址"))?
         .clone();
-    let dir = output_root
-        .join(sanitize_filename(&replay.course_name))
-        .join("_录播回放");
+    let dir = media::course_dir(output_root, &replay.course_name);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let sub_title = if replay.sub_title.trim().is_empty() {
         replay.replay_id.as_str()
@@ -451,6 +510,15 @@ fn prepare_hls(
     let failure: Mutex<Option<(usize, String)>> = Mutex::new(None);
     let started = Instant::now();
     let workers = (total - initial_ready).min(SEGMENT_CONCURRENCY);
+    let lanes: Vec<Http> = (0..workers.min(SEGMENT_CLIENT_LANES))
+        .map(|lane| {
+            if lane == 0 {
+                http.clone()
+            } else {
+                http.download_lane().unwrap_or_else(|_| http.clone())
+            }
+        })
+        .collect();
     let detail = format!("分片 {initial_ready}/{total} · 并发 {workers}");
     send_progress(
         tx,
@@ -464,8 +532,8 @@ fn prepare_hls(
     );
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let http = http.clone();
+        for worker in 0..workers {
+            let http = lanes[worker % lanes.len()].clone();
             let tx = tx.clone();
             let segments = &segments;
             let next = &next;
@@ -490,8 +558,9 @@ fn prepare_hls(
                     if segment.ready {
                         continue;
                     }
-                    match http.get_bytes(segment.remote.as_str()) {
-                        Ok(bytes) => {
+                    match fetch_segment(&http, segment.remote.as_str(), control) {
+                        Ok(None) => break,
+                        Ok(Some(bytes)) => {
                             if let Err(error) = write_atomic(&segment.path, &bytes) {
                                 record_failure(failure, index, format!("{error:#}"));
                                 break;
@@ -594,6 +663,33 @@ fn prepare_hls(
         output: output.to_path_buf(),
         duration,
     }))
+}
+
+/// GET one segment with retries and linear backoff. `Ok(None)` means the
+/// attempt was paused/stopped while waiting to retry.
+fn fetch_segment(http: &Http, url: &str, control: &DownloadControl) -> Result<Option<Vec<u8>>> {
+    let mut attempt = 0;
+    loop {
+        let Some(permit) = CONNECTION_BUDGET.acquire(control) else {
+            return Ok(None);
+        };
+        let result = http.get_bytes_follow_within(url, SEGMENT_TIMEOUT);
+        drop(permit);
+        match result {
+            Ok(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
+            Ok(_) if attempt + 1 >= SEGMENT_ATTEMPTS => return Err(anyhow!("分片内容为空")),
+            Err(error) if attempt + 1 >= SEGMENT_ATTEMPTS => return Err(error),
+            _ => {}
+        }
+        attempt += 1;
+        let deadline = Instant::now() + Duration::from_millis(800 * attempt as u64);
+        while Instant::now() < deadline {
+            if control.aborted() {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 fn record_failure(failure: &Mutex<Option<(usize, String)>>, index: usize, error: String) {
@@ -847,6 +943,25 @@ mod control_tests {
     use super::*;
 
     #[test]
+    fn connection_budget_caps_parallel_requests_across_downloads() {
+        let control = DownloadControl::new();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..GLOBAL_SEGMENT_CONNECTIONS * 2 {
+                scope.spawn(|| {
+                    let _permit = CONNECTION_BUDGET.acquire(&control).unwrap();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= GLOBAL_SEGMENT_CONNECTIONS);
+    }
+
+    #[test]
     fn pause_and_stop_abort_the_current_attempt() {
         let control = DownloadControl::new();
         assert!(!control.aborted());
@@ -893,6 +1008,33 @@ mod hls_tests {
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(&body);
         }
+    }
+
+    #[test]
+    fn retries_transient_segment_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response: &[u8] = if index == 0 {
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nseg"
+                };
+                let _ = stream.write_all(response);
+            }
+        });
+        let path = std::env::temp_dir().join(format!("course-share-retry-{}.json", std::process::id()));
+        let http = Http::new(&path).unwrap();
+        let control = DownloadControl::new();
+        let bytes = fetch_segment(&http, &format!("http://{address}/seg.ts"), &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"seg");
+        let _ = fs::remove_file(path);
     }
 
     #[test]
@@ -959,6 +1101,100 @@ mod hls_tests {
         assert!(playlist.contains("URI=\"init_001.mp4\""));
         assert!(!playlist.contains("seg0.ts"));
         assert!(!output.with_file_name("out.mp4.segments").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// BENCH_URL_FILE=… BENCH_N=120 BENCH_WORKERS=96 BENCH_LANES=8
+    /// cargo test --release bench_segments -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_segments() {
+        let env = |key: &str, default: usize| {
+            std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let url = fs::read_to_string(std::env::var("BENCH_URL_FILE").unwrap()).unwrap();
+        let (n, workers, lanes, skip) =
+            (env("BENCH_N", 120), env("BENCH_WORKERS", 96), env("BENCH_LANES", 8), env("BENCH_SKIP", 0));
+        let path = std::env::temp_dir().join("course-share-bench-cookies.json");
+        let http = Http::new(&path).unwrap();
+        let (base, body) = fetch_media_playlist(&http, url.trim(), 0).unwrap();
+        let segments: Vec<String> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .skip(skip)
+            .take(n)
+            .map(|l| base.join(l).unwrap().to_string())
+            .collect();
+        let clients: Vec<Http> = (0..lanes.max(1)).map(|_| http.download_lane().unwrap()).collect();
+        let next = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let slowest_ms = AtomicU64::new(0);
+        let control = DownloadControl::new();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let http = &clients[worker % clients.len()];
+                let (segments, next, bytes, slowest_ms, control) =
+                    (&segments, &next, &bytes, &slowest_ms, &control);
+                scope.spawn(move || loop {
+                    let Some(url) = segments.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let t = Instant::now();
+                    let data = fetch_segment(http, url, control).unwrap().unwrap();
+                    slowest_ms.fetch_max(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                });
+            }
+        });
+        let secs = started.elapsed().as_secs_f64();
+        let mb = bytes.load(Ordering::Relaxed) as f64 / 1e6;
+        println!(
+            "rust workers={workers} lanes={lanes}: {} segs {mb:.0} MB in {secs:.1}s = {:.1} MB/s, slowest segment {:.1}s",
+            segments.len(),
+            mb / secs,
+            slowest_ms.load(Ordering::Relaxed) as f64 / 1000.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench_full {
+    use super::*;
+
+    /// Runs the real prepare_hls path (download + write segments, no merge).
+    #[test]
+    #[ignore]
+    fn bench_prepare_hls() {
+        let url = fs::read_to_string(std::env::var("BENCH_URL_FILE").unwrap()).unwrap();
+        let root = PathBuf::from(std::env::var("BENCH_OUT").unwrap());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // A copy of the app's cookies: the AES key needs the login token.
+        let _ = fs::copy(crate::config::AppConfig::cookie_path(), root.join("cookies.json"));
+        let http = Http::new(root.join("cookies.json")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for _ in rx {});
+        let control = DownloadControl::new();
+        let started = Instant::now();
+        let prepared = prepare_hls(&http, url.trim(), &root.join("out.mp4"), 1, "b", "b", &control, &tx)
+            .unwrap()
+            .unwrap();
+        let secs = started.elapsed().as_secs_f64();
+        let bytes: u64 = fs::read_dir(&prepared.cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        println!(
+            "prepare_hls: {:.0} MB in {secs:.1}s = {:.1} MB/s",
+            bytes as f64 / 1e6,
+            bytes as f64 / 1e6 / secs
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

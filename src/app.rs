@@ -139,6 +139,7 @@ pub struct AppState {
     pub(crate) plaza_courses: Vec<CourseGroup>,
     pub(crate) plaza_shares: Vec<Share>,
     pub(crate) plaza_detail_loading: bool,
+    pub(crate) plaza_refreshing: bool,
     pub(crate) favorite_shares: Vec<Share>,
     pub(crate) plaza_loading_more: bool,
     pub(crate) plaza_has_more: bool,
@@ -171,6 +172,9 @@ pub struct AppState {
 impl AppState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
+        // Nothing is downloading yet, so it is safe to move old replays out of
+        // the `_录播回放` subfolder.
+        media::flatten_legacy_dirs(&config.download_path());
         let credentials = crate::config::Credentials::load();
         let starred_courses: HashSet<String> = config.starred_courses.iter().cloned().collect();
         let username = cx.new(|cx| {
@@ -256,6 +260,7 @@ impl AppState {
             plaza_courses: Vec::new(),
             plaza_shares: Vec::new(),
             plaza_detail_loading: false,
+            plaza_refreshing: false,
             favorite_shares: Vec::new(),
             plaza_loading_more: false,
             plaza_has_more: false,
@@ -1140,10 +1145,7 @@ impl AppState {
     }
 
     fn replay_output_dir(&self, replay: &Replay) -> PathBuf {
-        self.config
-            .download_path()
-            .join(media::sanitize_filename(&replay.course_name))
-            .join("_录播回放")
+        media::course_dir(&self.config.download_path(), &replay.course_name)
     }
 
     pub(crate) fn replay_downloaded(&self, replay: &Replay) -> bool {
@@ -2368,6 +2370,115 @@ impl AppState {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
         self.status = "已复制到剪贴板".to_string();
         cx.notify();
+    }
+
+    /// "更新回放": look up the course's live schedule and publish lessons the
+    /// plaza is missing, then reload the course's replay list.
+    pub(crate) fn refresh_plaza_course(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plaza_refreshing {
+            return;
+        }
+        let Some(key) = self.plaza_selected_course.clone() else {
+            return;
+        };
+        let Some(group) = self
+            .plaza_courses
+            .iter()
+            .find(|course| course.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        let http = match self.http.clone() {
+            Some(http) => http,
+            None => match Http::new(AppConfig::cookie_path()) {
+                Ok(http) => http,
+                Err(error) => {
+                    self.error = Some(format!("{error:#}"));
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        let username = self.username.read(cx).value().trim().to_string();
+        let password = self.password.read(cx).value().to_string();
+        let uploader = if username.is_empty() {
+            "anonymous".to_string()
+        } else {
+            username.clone()
+        };
+        let backend = self.config.backend_url.clone();
+        let existing = self.plaza_shares.clone();
+        self.plaza_refreshing = true;
+        self.error = None;
+        self.status = format!("正在从学校查询《{}》的最新回放…", group.course_name);
+        cx.notify();
+        self.run_blocking(
+            window,
+            cx,
+            move || -> anyhow::Result<(Http, crate::plaza_refresh::RefreshOutcome)> {
+                let http = if crate::haoxue::session_valid(&http) {
+                    http
+                } else if username.is_empty() || password.is_empty() {
+                    anyhow::bail!("好学登录已失效：请先在登录页填写学号和密码");
+                } else {
+                    match auth::begin_haoxue_login(&username, &password, AppConfig::cookie_path())? {
+                        auth::LoginOutcome::Success(http) => http,
+                        auth::LoginOutcome::Verification(_) => anyhow::bail!(
+                            "好学登录需要验证码：请先在「课程」页完成好学登录后再更新"
+                        ),
+                        auth::LoginOutcome::Failed(message) => {
+                            anyhow::bail!("好学登录失败：{message}")
+                        }
+                    }
+                };
+                crate::haoxue::normalize_cookies(&http);
+                let outcome = crate::plaza_refresh::refresh_course(
+                    &http, &backend, &group, &existing, &uploader,
+                )?;
+                Ok((http, outcome))
+            },
+            move |this, result, window, cx| {
+                this.plaza_refreshing = false;
+                match result {
+                    Ok((http, outcome)) => {
+                        this.http = Some(http);
+                        this.status = if outcome.added > 0 {
+                            format!(
+                                "学校共有 {} 节回放，已补全 {} 节新回放",
+                                outcome.live, outcome.added
+                            )
+                        } else if outcome.live > 0 {
+                            format!("已是最新：学校共有 {} 节回放，广场都有了", outcome.live)
+                        } else {
+                            "学校那边暂时没有这门课的回放".to_string()
+                        };
+                        this.error = (!outcome.errors.is_empty()).then(|| {
+                            format!(
+                                "{} 节发布失败：\n{}",
+                                outcome.errors.len(),
+                                outcome.errors.join("\n")
+                            )
+                        });
+                        if outcome.added > 0 {
+                            if let Some(course) =
+                                this.plaza_courses.iter_mut().find(|course| course.key == key)
+                            {
+                                course.count += outcome.added;
+                            }
+                            if this.plaza_selected_course.as_deref() == Some(key.as_str()) {
+                                this.load_plaza_detail(key, window, cx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.status = "更新回放失败".to_string();
+                        this.error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn replay_from_share(share: &Share) -> Replay {
