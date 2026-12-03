@@ -3,6 +3,7 @@
 mod app;
 mod auth;
 mod blackboard;
+mod cli;
 mod config;
 mod cookies;
 mod download;
@@ -23,11 +24,26 @@ mod ui_plaza;
 mod ui_scroll;
 mod ui_settings;
 mod update;
+mod web;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{point, px, size, Bounds, WindowBounds, WindowDecorations, WindowOptions};
 
 fn main() {
+    if web::is_web() {
+        if let Err(error) = web::run() {
+            eprintln!("\n错误：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli::is_probe() {
+        if let Err(error) = cli::run() {
+            eprintln!("\n错误：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {

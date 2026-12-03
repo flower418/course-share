@@ -45,6 +45,15 @@ pub fn normalize_cookies(http: &Http) {
     }
 }
 
+/// Search the Haoxue course catalog by name. This is the same query used by
+/// `list_replays`, exposed for the live probe / future live course browser.
+pub fn search_courses(http: &Http, search: &str) -> Result<Vec<Value>> {
+    let token = http
+        .cookie_value("_token2")
+        .ok_or_else(|| anyhow!("好学未登录（缺少 _token2）"))?;
+    fetch_courses(http, &token, search)
+}
+
 pub fn list_replays(http: &Http, course: &Course) -> Result<Vec<Replay>> {
     let token = http
         .cookie_value("_token2")

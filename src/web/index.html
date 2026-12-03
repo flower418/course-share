@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Course Share</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --line: #d8dee4;
+    --line-soft: #eaeef2;
+    --text: #1f2328;
+    --muted: #656d76;
+    --accent: #0969da;
+    --ok: #1a7f37;
+    --bad: #cf222e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 12px 20px 8px;
+  }
+  .head-row { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  .status { color: var(--muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .status b { color: var(--text); font-weight: 600; }
+  .filters { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+  .filters label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  select, input[type=search], button {
+    height: 32px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    padding: 0 8px;
+    outline: none;
+  }
+  select:focus, input[type=search]:focus { border-color: var(--accent); }
+  input[type=search] { flex: 1; min-width: 240px; }
+  button {
+    background: #24292f;
+    color: #fff;
+    border-color: #24292f;
+    cursor: pointer;
+    padding: 0 12px;
+  }
+  button:hover { background: #32383f; }
+  button:disabled { background: #8c959f; border-color: #8c959f; cursor: not-allowed; }
+  .progress { height: 2px; background: var(--line-soft); margin-top: 10px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+  .message { font-size: 12px; color: var(--muted); margin-top: 6px; min-height: 1em; }
+  .error { font-size: 12px; color: var(--bad); margin-top: 4px; white-space: pre-wrap; }
+  main { padding: 14px 20px 24px; }
+  .columns { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .panel-head {
+    display: flex; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line-soft);
+    font-size: 12px; color: var(--muted); background: #fbfcfd;
+  }
+  .panel-head b { color: var(--text); font-size: 13px; font-weight: 600; }
+  .course-list { height: calc(100vh - 300px); min-height: 320px; overflow: auto; }
+  .course-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 120px 62px 50px;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line-soft);
+    cursor: pointer;
+    align-items: center;
+  }
+  .course-row:hover { background: #f6f8fa; }
+  .course-row.active { background: #eef5ff; }
+  .course-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .course-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cell { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .count { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .detail { padding: 12px; min-height: 320px; }
+  .detail h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .detail .meta { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  .replays { max-height: calc(100vh - 390px); overflow: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line-soft); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; background: #fbfcfd; position: sticky; top: 0; }
+  td { font-size: 12px; vertical-align: middle; }
+  td .muted, .muted { color: var(--muted); }
+  .empty { padding: 28px 12px; text-align: center; color: var(--muted); }
+  .downloads { margin-top: 14px; }
+  .job { padding: 8px 12px; border-bottom: 1px solid var(--line-soft); }
+  .job:last-child { border-bottom: 0; }
+  .job-top { display: flex; justify-content: space-between; gap: 10px; }
+  .job-title { font-weight: 500; }
+  .job-state { color: var(--muted); font-size: 12px; }
+  .job-detail { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .job .progress { margin-top: 6px; }
+  .job-path { color: var(--ok); font-size: 12px; margin-top: 2px; word-break: break-all; }
+  .job-error { color: var(--bad); font-size: 12px; margin-top: 2px; white-space: pre-wrap; }
+  @media (max-width: 900px) {
+    .columns { grid-template-columns: 1fr; }
+    .course-list { height: 320px; }
+    .replays { max-height: none; }
+    .course-row { grid-template-columns: minmax(0, 1fr) 60px 50px; }
+    .course-row .cell.college { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="head-row">
+    <h1>Course Share</h1>
+    <div class="status">
+      <span>课程 <b id="course-count">0</b></span>
+      <span>已映射 <b id="mapped-count">0</b></span>
+      <span>映射 <b id="map-count">0 / 0</b></span>
+      <span>天数 <b id="day-count">0 / 0</b></span>
+      <span id="phase">启动中</span>
+      <span id="last-sync"></span>
+    </div>
+  </div>
+
+  <div class="filters">
+    <label>学期
+      <select id="term"></select>
+    </label>
+    <label>类型
+      <select id="type">
+        <option value="">全部</option>
+        <option value="本科">本科</option>
+        <option value="研究生">研究生</option>
+      </select>
+    </label>
+    <label>院系
+      <select id="college"><option value="">全部院系</option></select>
+    </label>
+    <input id="search" type="search" placeholder="课程名 / 教师 / course_id / 课程号">
+    <button id="sync">同步</button>
+  </div>
+
+  <div class="progress"><div id="bar"></div></div>
+  <div class="message" id="message"></div>
+  <div class="error" id="error"></div>
+</header>
+
+<main>
+  <div class="columns">
+    <section class="panel">
+      <div class="panel-head"><b>课程</b><span id="course-total"></span></div>
+      <div class="course-list" id="courses"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><b>回放</b><span id="detail-hint">选择左侧课程</span></div>
+      <div class="detail" id="detail">
+        <div class="empty">选择课程后显示回放。</div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel downloads">
+    <div class="panel-head"><b>下载</b><span class="muted">最多同时 2 个</span></div>
+    <div id="downloads"></div>
+  </section>
+</main>
+
+<script>
+const TERMS = ["26-27-1", "25-26-2", "25-26-1", "24-25-2", "24-25-1"];
+const $ = (selector) => document.querySelector(selector);
+let selectedCourse = null;
+let searchTimer = null;
+let activeTerm = null;
+let pendingTerm = null;
+let lastLoad = 0;
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[ch]));
+}
+
+function fmt(value) { return Number(value || 0).toLocaleString("zh-CN"); }
+
+function typeLabel(value) {
+  if (value === "1" || value === "本科") return "本科";
+  if (value === "2" || value === "研究生") return "研究生";
+  return "-";
+}
+
+function message(text) {
+  $("#message").textContent = text || "";
+}
+
+async function getJSON(url, options) {
+  const response = await fetch(url, options);
+  let data = {};
+  try { data = await response.json(); } catch (error) { data = {}; }
+  if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+  return data;
+}
+
+function setStatus(status) {
+  $("#phase").textContent = status.phase || "-";
+  $("#course-count").textContent = fmt(status.courses);
+  $("#mapped-count").textContent = fmt(status.mapped);
+  $("#map-count").textContent = `${status.map_done || 0} / ${status.map_total || 0}`;
+  $("#day-count").textContent = `${status.days_done || 0} / ${status.days_total || 0}`;
+  $("#last-sync").textContent = status.last_sync ? `最近同步 ${status.last_sync}` : "";
+  $("#error").textContent = status.error || "";
+
+  let percent = 100;
+  if (status.syncing) {
+    if (status.phase === "建立回放映射" && status.map_total > 0) {
+      percent = Math.round((status.map_done / status.map_total) * 100);
+    } else if (status.days_total > 0) {
+      percent = Math.round((status.days_done / status.days_total) * 100);
+    } else {
+      percent = 5;
+    }
+  }
+  $("#bar").style.width = `${percent}%`;
+  $("#sync").disabled = Boolean(status.syncing);
+
+  if (status.term) {
+    if (pendingTerm && status.term === pendingTerm) {
+      pendingTerm = null;
+    }
+    const select = $("#term");
+    if (!pendingTerm && select.value !== status.term &&
+        Array.from(select.options).some((option) => option.value === status.term)) {
+      select.value = status.term;
+    }
+    if (status.term !== activeTerm) {
+      activeTerm = status.term;
+      setTimeout(loadCourses, 300);
+    }
+  }
+  if (status.syncing && Date.now() - lastLoad > 6000) {
+    loadCourses();
+  }
+}
+
+async function refreshStatus() {
+  try {
+    const status = await getJSON("/api/status");
+    setStatus(status);
+  } catch (error) {
+    $("#error").textContent = String(error.message || error);
+  }
+}
+
+function updateColleges(colleges) {
+  const select = $("#college");
+  const current = select.value;
+  select.innerHTML = `<option value="">全部院系</option>` +
+    colleges.map((college) => `<option value="${esc(college)}">${esc(college)}</option>`).join("");
+  if (Array.from(select.options).some((option) => option.value === current)) {
+    select.value = current;
+  } else {
+    select.value = "";
+  }
+}
+
+function renderCourses(data) {
+  const courses = data.courses || [];
+  const box = $("#courses");
+  $("#course-total").textContent = `共 ${fmt(data.total)} 门` +
+    (data.total > courses.length ? `（显示前 ${courses.length}）` : "");
+  if (!courses.length) {
+    box.innerHTML = `<div class="empty">没有匹配的课程。</div>`;
+    return;
+  }
+  box.innerHTML = courses.map((course) => `
+    <div class="course-row ${selectedCourse === course.id ? "active" : ""}" data-id="${esc(course.id)}">
+      <div>
+        <div class="course-name" title="${esc(course.title)}">${esc(course.title || "(未命名)")}</div>
+        <div class="course-sub">${esc(course.teacher || "-")} · ${esc(course.term || "-")}</div>
+      </div>
+      <div class="cell college">${esc(course.college || "-")}</div>
+      <div class="cell">${esc(typeLabel(course.student_type))}</div>
+      <div class="count">${course.sessions || 0}</div>
+    </div>
+  `).join("");
+  box.querySelectorAll(".course-row").forEach((row) => {
+    row.addEventListener("click", () => selectCourse(row.dataset.id));
+  });
+}
+
+async function loadCourses() {
+  lastLoad = Date.now();
+  const params = new URLSearchParams({
+    q: $("#search").value.trim(),
+    type: $("#type").value,
+    college: $("#college").value,
+  });
+  try {
+    const data = await getJSON(`/api/courses?${params.toString()}`);
+    updateColleges(data.colleges || []);
+    renderCourses(data);
+  } catch (error) {
+    message(`加载课程失败：${error.message || error}`);
+  }
+}
+
+function renderCourse(course) {
+  selectedCourse = course.id;
+  document.querySelectorAll(".course-row").forEach((row) => {
+    row.classList.toggle("active", row.dataset.id === course.id);
+  });
+
+  const sessions = course.sessions || [];
+  const rows = sessions.map((session) => {
+    const count = (session.media || []).length;
+    const kind = count ? session.media[0].kind : "";
+    const button = count
+      ? `<button data-course="${esc(course.id)}" data-sub="${esc(session.sub_id)}">下载</button>`
+      : `<button disabled>无媒体</button>`;
+    return `
+      <tr>
+        <td>${esc(session.begin || "-")}</td>
+        <td>${esc(session.title || "-")}<div class="muted">sub_id=${esc(session.sub_id)}</div></td>
+        <td>${count ? `${count} ${esc(kind)}` : "-"}</td>
+        <td>${button}</td>
+      </tr>`;
+  }).join("");
+
+  $("#detail").innerHTML = `
+    <h2>${esc(course.title || "(未命名)")}</h2>
+    <div class="meta">
+      ${esc(course.teacher || "-")} · ${esc(course.college || "-")} ·
+      ${esc(typeLabel(course.student_type))} · ${esc(course.term || "-")} ·
+      course_id=${esc(course.id)} ${course.kcdm ? " · kcdm=" + esc(course.kcdm) : ""}
+    </div>
+    ${sessions.length ? `
+      <div class="replays">
+        <table>
+          <thead><tr><th>时间</th><th>回放</th><th>媒体</th><th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>` : `<div class="empty">暂时没有回放。同步完成后重试，或换一门课。</div>`}
+  `;
+  $("#detail-hint").textContent = `${sessions.length} 个时段`;
+  $("#detail").querySelectorAll("button[data-sub]").forEach((button) => {
+    button.addEventListener("click", () => download(button.dataset.course, button.dataset.sub, button));
+  });
+}
+
+async function selectCourse(id) {
+  selectedCourse = id;
+  $("#detail-hint").textContent = "加载中";
+  $("#detail").innerHTML = `<div class="empty">正在加载回放…</div>`;
+  try {
+    const course = await getJSON(`/api/course?id=${encodeURIComponent(id)}`);
+    renderCourse(course);
+  } catch (error) {
+    $("#detail").innerHTML = `<div class="empty">加载失败：${esc(error.message || error)}</div>`;
+    $("#detail-hint").textContent = "失败";
+  }
+}
+
+async function download(courseId, subId, button) {
+  button.disabled = true;
+  button.textContent = "加入中";
+  try {
+    await getJSON("/api/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ course_id: courseId, sub_id: subId }),
+    });
+    button.textContent = "已加入";
+    message("已加入下载队列。");
+    refreshDownloads();
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "下载";
+    message(`下载失败：${error.message || error}`);
+  }
+}
+
+function jobPercent(job) {
+  if (job.state === "done") return 100;
+  if (!job.total) return job.state === "downloading" ? 10 : 0;
+  return Math.max(0, Math.min(100, Math.round((job.downloaded / job.total) * 100)));
+}
+
+function renderDownloads(jobs) {
+  const box = $("#downloads");
+  if (!jobs.length) {
+    box.innerHTML = `<div class="empty">还没有下载任务。</div>`;
+    return;
+  }
+  const labels = {
+    queued: "排队中", downloading: "下载中", merging: "合并中",
+    done: "完成", failed: "失败"
+  };
+  box.innerHTML = jobs.map((job) => `
+    <div class="job">
+      <div class="job-top">
+        <div class="job-title">${esc(job.course)} · ${esc(job.title)}</div>
+        <div class="job-state">${esc(labels[job.state] || job.state)}</div>
+      </div>
+      <div class="job-detail">${esc(job.detail || "")}</div>
+      <div class="progress"><div style="width:${jobPercent(job)}%"></div></div>
+      ${job.path ? `<div class="job-path">${esc(job.path)}</div>` : ""}
+      ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ""}
+    </div>
+  `).join("");
+}
+
+async function refreshDownloads() {
+  try {
+    renderDownloads(await getJSON("/api/downloads"));
+  } catch (error) {
+    // ignore
+  }
+}
+
+function initTerms(current) {
+  const select = $("#term");
+  const terms = TERMS.includes(current) ? TERMS : [current, ...TERMS];
+  select.innerHTML = terms.map((term) => `<option value="${esc(term)}">${esc(term)}</option>`).join("");
+  select.value = current;
+}
+
+async function startSync() {
+  const term = $("#term").value;
+  pendingTerm = term;
+  $("#sync").disabled = true;
+  message(`正在同步 ${term}…`);
+  try {
+    await getJSON("/api/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ term }),
+    });
+    $("#college").value = "";
+    setTimeout(loadCourses, 800);
+    setTimeout(refreshStatus, 800);
+  } catch (error) {
+    message(`同步失败：${error.message || error}`);
+    $("#sync").disabled = false;
+  }
+}
+
+$("#term").addEventListener("change", startSync);
+$("#type").addEventListener("change", loadCourses);
+$("#college").addEventListener("change", loadCourses);
+$("#sync").addEventListener("click", startSync);
+$("#search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadCourses, 250);
+});
+
+(async function main() {
+  await refreshStatus();
+  const status = await getJSON("/api/status").catch(() => ({}));
+  initTerms(status.term || "26-27-1");
+  await loadCourses();
+  await refreshDownloads();
+  setInterval(refreshStatus, 2000);
+  setInterval(refreshDownloads, 1500);
+})();
+</script>
+</body>
+</html>
