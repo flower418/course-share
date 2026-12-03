@@ -1,5 +1,7 @@
 # Course Share
 
+> Fork 自 [dfshfghj/course-share](https://github.com/dfshfghj/course-share)
+
 |课程广场|回放列表|
 | ---- | ---- |
 |![](.github/assets/ground.png)|![](.github/assets/replay_list.png)|
@@ -10,7 +12,7 @@
 
 ## 使用
 
-从 [release](https://github.com/dfshfghj/course-share/releases) 中下载并解压，运行`course-share`
+从 [release](https://github.com/flower418/course-share/releases) 中下载并解压，运行`course-share`
 
 ## 开发
 

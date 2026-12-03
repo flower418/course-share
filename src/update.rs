@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 const RELEASES_API: &str =
-    "https://api.github.com/repos/dfshfghj/course-share/releases/latest";
+    "https://api.github.com/repos/flower418/course-share/releases/latest";
 
 #[derive(Clone, Debug)]
 pub(crate) struct UpdateInfo {
@@ -19,7 +19,7 @@ struct Release {
 
 pub(crate) fn perform_update() -> Result<String> {
     let status = self_update::backends::github::Update::configure()
-        .repo_owner("dfshfghj")
+        .repo_owner("flower418")
         .repo_name("course-share")
         .bin_name("course-share")
         .bin_path_in_archive("course-share-{{ target }}/{{ bin }}")

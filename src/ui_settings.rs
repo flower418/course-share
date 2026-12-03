@@ -9,7 +9,7 @@ use gpui_kit::{div, Context, IntoElement, Window};
 impl AppState {
     pub(crate) fn settings_view(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ffmpeg = crate::ffmpeg::locate(&self.ffmpeg_input.read(cx).value());
-        let project_url = "https://github.com/dfshfghj/course-share";
+        let project_url = "https://github.com/flower418/course-share";
         div()
             .size_full()
             .p_6()
