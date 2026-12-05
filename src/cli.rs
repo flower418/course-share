@@ -397,6 +397,30 @@ pub(crate) fn fetch_course_sessions(http: &Http, course_id: &str) -> Result<Vec<
         .unwrap_or_default())
 }
 
+/// A course's lessons without their media details: much lighter than
+/// `fetch_course_sessions`, still carrying the college and each lesson's
+/// `sub_status` (6 = recorded).
+pub(crate) fn fetch_course_overview(http: &Http, course_id: &str) -> Result<Vec<Value>> {
+    let mut url = Url::parse(
+        "https://onlineroomse.pku.edu.cn/courseapi/v2/schedule/search-live-course-list",
+    )
+    .context("build onlineroomse schedule URL")?;
+    url.query_pairs_mut()
+        .append_pair("course_id", course_id)
+        .append_pair("all", "1")
+        .append_pair("show_all", "1")
+        .append_pair("show_delete", "2");
+    let value = http
+        .get_json(url.as_str(), ONLINE_HEADERS)
+        .context("查询 onlineroomse 课程概况")?;
+    ensure_code_zero(&value)?;
+    Ok(value
+        .get("list")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
 fn ensure_code_zero(value: &Value) -> Result<()> {
     let code = value
         .get("code")

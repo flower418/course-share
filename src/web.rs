@@ -13,18 +13,20 @@ use crate::config::AppConfig;
 use crate::download::{self, DownloadControl, DownloadEvent, MergeOutcome, Prepared};
 use crate::ffmpeg;
 use crate::http::Http;
-use crate::media::MediaCandidate;
+use crate::catalog::{
+    apply_detail_metadata, format_term, load_cache, now_secs, parse_info, save_cache,
+    sessions_from_items, term_dates, CachedCourse,
+};
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
-use serde::{Deserialize, Serialize};
+use chrono::{Duration as ChronoDuration, Local};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use url::Url;
 
@@ -32,43 +34,6 @@ const INDEX_HTML: &str = include_str!("web/index.html");
 const MAX_SEARCH_RESULTS: usize = 300;
 const MAX_ACTIVE_DOWNLOADS: usize = 2;
 const SESSION_TTL_SECS: i64 = 6 * 3600;
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct CachedSession {
-    sub_id: String,
-    title: String,
-    begin: String,
-    begin_unix: i64,
-    duration_secs: i64,
-    guid: String,
-    media: Vec<MediaCandidate>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct CachedCourse {
-    id: String,
-    title: String,
-    teacher: String,
-    room: String,
-    college: String,
-    term: String,
-    kcdm: String,
-    #[serde(default)]
-    student_type: String,
-    #[serde(default)]
-    sessions: Vec<CachedSession>,
-    #[serde(default)]
-    updated_at: i64,
-    #[serde(default)]
-    sessions_updated_at: i64,
-}
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct CacheFile {
-    term: String,
-    updated_at: i64,
-    courses: Vec<CachedCourse>,
-}
 
 #[derive(Clone, Serialize)]
 struct SyncStatus {
@@ -180,7 +145,7 @@ pub fn run() -> Result<()> {
     println!("Course Share Web GUI: {url}");
     println!("按 Ctrl-C 停止。");
     if options.open_browser {
-        if let Err(error) = crate::preview::open_browser(&url) {
+        if let Err(error) = crate::browser::open_browser(&url) {
             eprintln!("打开浏览器失败：{error:#}；请手动访问 {url}");
         }
     }
@@ -497,178 +462,6 @@ fn sync_catalog(state: &Shared, term: &str) -> Result<()> {
     }
     let _ = save_cache(term, &courses);
     Ok(())
-}
-
-fn sessions_from_items(items: &[Value]) -> Vec<CachedSession> {
-    let mut sessions: Vec<CachedSession> = items
-        .iter()
-        .filter_map(|item| {
-            let sub_id = cli::field(item, "sub_id");
-            if sub_id.is_empty() {
-                return None;
-            }
-            let begin = cli::field(item, "course_begin");
-            let begin_unix = begin.trim().parse::<i64>().unwrap_or(0);
-            let end_unix = cli::field(item, "course_over")
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(0);
-            Some(CachedSession {
-                sub_id,
-                title: cli::field(item, "sub_title"),
-                begin: crate::onlineroomse::format_timestamp_value(&begin),
-                begin_unix,
-                duration_secs: end_unix.saturating_sub(begin_unix).max(0),
-                guid: cli::field(item, "resource_guid"),
-                media: cli::session_media(item),
-            })
-        })
-        .collect();
-    sessions.sort_by_key(|session| session.begin_unix);
-    sessions
-}
-
-fn parse_info(item: &Value) -> Value {
-    let raw = cli::field(item, "information");
-    serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null)
-}
-
-fn format_term(info: &Value) -> String {
-    let year = cli::field(info, "kkxn");
-    let semester = cli::field(info, "kkxq");
-    if year.is_empty() || semester.is_empty() {
-        String::new()
-    } else {
-        format!("{year}学年第{semester}学期")
-    }
-}
-
-fn apply_detail_metadata(course: &mut CachedCourse, items: &[Value]) {
-    let Some(item) = items.first() else {
-        return;
-    };
-    let title = cli::field(item, "title");
-    if !title.is_empty() {
-        course.title = title;
-    }
-    let teacher = {
-        let name = cli::field(item, "lecturer_name");
-        if name.is_empty() {
-            cli::field(item, "realname")
-        } else {
-            name
-        }
-    };
-    if !teacher.is_empty() {
-        course.teacher = teacher;
-    }
-    let room = cli::field(item, "room_name");
-    if !room.is_empty() {
-        course.room = room;
-    }
-    let college = cli::field(item, "structure_name");
-    if !college.is_empty() {
-        course.college = college;
-    }
-    let info = parse_info(item);
-    let term = format_term(&info);
-    if !term.is_empty() {
-        course.term = term;
-    }
-    let kcdm = cli::field(&info, "kcdm");
-    if !kcdm.is_empty() {
-        course.kcdm = kcdm;
-    }
-    let student_type = cli::field(item, "course_student_type");
-    if !student_type.is_empty() {
-        course.student_type = student_type;
-    }
-}
-
-fn term_dates(term: &str) -> (NaiveDate, NaiveDate) {
-    let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid term date");
-    match term {
-        "24-25-1" => (date(2024, 9, 9), date(2025, 1, 12)),
-        "24-25-2" => (date(2025, 2, 17), date(2025, 6, 22)),
-        "24-25-3" => (date(2025, 6, 23), date(2025, 8, 31)),
-        "25-26-1" => (date(2025, 9, 8), date(2026, 1, 11)),
-        "25-26-2" => (date(2026, 2, 16), date(2026, 6, 21)),
-        "25-26-3" => (date(2026, 6, 22), date(2026, 8, 30)),
-        "26-27-1" => (date(2026, 9, 7), date(2027, 1, 10)),
-        "26-27-2" => (date(2027, 2, 15), date(2027, 6, 20)),
-        _ => current_term_dates(),
-    }
-}
-
-fn current_term_dates() -> (NaiveDate, NaiveDate) {
-    let today = Local::now().date_naive();
-    let year = today.year();
-    let month = today.month();
-    let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid current term date");
-    match month {
-        9..=12 => (date(year, 9, 7), date(year + 1, 1, 10)),
-        1 => (date(year - 1, 9, 7), date(year, 1, 10)),
-        2..=6 => (date(year, 2, 15), date(year, 6, 20)),
-        _ => (date(year, 6, 22), date(year, 8, 30)),
-    }
-}
-
-fn cache_paths(term: &str) -> Vec<PathBuf> {
-    let file = format!("web-catalog-{term}.json");
-    vec![
-        AppConfig::data_dir().join(&file),
-        std::env::temp_dir().join("course-share").join(&file),
-    ]
-}
-
-fn load_cache(term: &str) -> Vec<CachedCourse> {
-    for path in cache_paths(term) {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Ok(cache) = serde_json::from_str::<CacheFile>(&text) {
-            return cache.courses;
-        }
-    }
-    Vec::new()
-}
-
-fn save_cache(term: &str, courses: &[CachedCourse]) -> Result<()> {
-    let cache = CacheFile {
-        term: term.to_string(),
-        updated_at: now_secs(),
-        courses: courses.to_vec(),
-    };
-    let data = serde_json::to_vec(&cache).context("serialize cache")?;
-    let mut last_error = None;
-    for path in cache_paths(term) {
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        if let Err(error) = fs::create_dir_all(parent) {
-            last_error = Some(format!("create {}: {error}", parent.display()));
-            continue;
-        }
-        let temporary = path.with_extension("json.tmp");
-        match fs::write(&temporary, &data).and_then(|_| fs::rename(&temporary, &path)) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                last_error = Some(format!("write {}: {error}", path.display()));
-            }
-        }
-    }
-    bail!(
-        "保存缓存失败：{}",
-        last_error.unwrap_or_else(|| "没有可写路径".to_string())
-    )
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn handle(mut request: Request, state: Shared) {

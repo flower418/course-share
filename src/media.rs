@@ -331,23 +331,60 @@ pub fn output_path(dir: &std::path::Path, course: &str, sub_title: &str, lecture
     dir.join(format!("{name}.mp4"))
 }
 
-pub fn find_downloaded(dir: &std::path::Path, sub_title: &str, lecturer: &str) -> Option<PathBuf> {
-    let path = output_path(dir, "", sub_title, lecturer);
-    let stem = path
+/// One entry of a download folder, read once and reused for every replay row.
+#[derive(Clone, Debug)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub is_dir: bool,
+    pub len: u64,
+}
+
+pub fn list_dir(dir: &std::path::Path) -> Vec<DirEntryInfo> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some(DirEntryInfo {
+                name: entry.file_name().to_string_lossy().to_string(),
+                is_dir: meta.is_dir(),
+                len: meta.len(),
+            })
+        })
+        .collect()
+}
+
+fn replay_stems(dir: &std::path::Path, sub_title: &str, lecturer: &str) -> (String, String) {
+    let stem = output_path(dir, "", sub_title, lecturer)
         .file_stem()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
-    let legacy_stem = format!("- {stem}");
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+    let legacy = format!("- {stem}");
+    (stem, legacy)
+}
+
+pub fn find_downloaded(dir: &std::path::Path, sub_title: &str, lecturer: &str) -> Option<PathBuf> {
+    find_downloaded_in(dir, &list_dir(dir), sub_title, lecturer)
+}
+
+pub fn find_downloaded_in(
+    dir: &std::path::Path,
+    entries: &[DirEntryInfo],
+    sub_title: &str,
+    lecturer: &str,
+) -> Option<PathBuf> {
+    let (stem, legacy_stem) = replay_stems(dir, sub_title, lecturer);
+    for entry in entries {
+        if entry.is_dir || entry.len == 0 {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+        let name = entry.name.as_str();
         if name.ends_with(".part.mp4") || name.contains(".segments") {
             continue;
         }
+        let path = std::path::Path::new(name);
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -356,42 +393,30 @@ pub fn find_downloaded(dir: &std::path::Path, sub_title: &str, lecturer: &str) -
         if !["mp4", "mkv", "m4v", "mov", "flv", "webm", "ts"].contains(&extension.as_str()) {
             continue;
         }
-        let file_stem = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        if (file_stem == stem || file_stem == legacy_stem)
-            && path.metadata().map(|meta| meta.len() > 0).unwrap_or(false)
-        {
-            return Some(path);
+        let file_stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("");
+        if file_stem == stem || file_stem == legacy_stem {
+            return Some(dir.join(name));
         }
     }
     None
 }
 
-pub fn find_in_progress(dir: &std::path::Path, sub_title: &str, lecturer: &str) -> bool {
-    let path = output_path(dir, "", sub_title, lecturer);
-    let stem = path
-        .file_stem()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let legacy_stem = format!("- {stem}");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if entry.path().is_dir() {
-            if name.ends_with(".segments") && (name.contains(&stem) || name.contains(&legacy_stem)) {
-                return true;
-            }
-        } else if name.ends_with(".part.mp4")
-            && (name.contains(&stem) || name.contains(&legacy_stem))
-        {
-            return true;
+pub fn find_in_progress_in(
+    dir: &std::path::Path,
+    entries: &[DirEntryInfo],
+    sub_title: &str,
+    lecturer: &str,
+) -> bool {
+    let (stem, legacy_stem) = replay_stems(dir, sub_title, lecturer);
+    entries.iter().any(|entry| {
+        let name = entry.name.as_str();
+        let matches = name.contains(&stem) || name.contains(&legacy_stem);
+        if entry.is_dir {
+            name.ends_with(".segments") && matches
+        } else {
+            name.ends_with(".part.mp4") && matches
         }
-    }
-    false
+    })
 }
 
 pub fn format_bytes(value: u64) -> String {

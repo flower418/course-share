@@ -3,6 +3,8 @@
 mod app;
 mod auth;
 mod blackboard;
+mod browser;
+mod catalog;
 mod cli;
 mod config;
 mod cookies;
@@ -13,15 +15,13 @@ mod haoxue;
 mod http;
 mod media;
 mod onlineroomse;
-mod plaza_refresh;
-mod preview;
+mod par;
 mod replay_table;
-mod share;
 mod smooth_scroll;
 mod theme;
 mod ui;
+mod ui_catalog;
 mod ui_courses;
-mod ui_plaza;
 mod ui_scroll;
 mod ui_settings;
 mod update;
@@ -29,6 +29,37 @@ mod web;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{point, px, size, Bounds, WindowBounds, WindowDecorations, WindowOptions};
+
+gpui_kit::actions!(course_share, [Quit, Hide, HideOthers]);
+
+fn install_app_menu(cx: &mut gpui_kit::App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("cmd-q", Quit, None),
+        gpui_kit::KeyBinding::new("cmd-h", Hide, None),
+        gpui_kit::KeyBinding::new("alt-cmd-h", HideOthers, None),
+    ]);
+    cx.set_menus([gpui_kit::Menu {
+        name: "Course Share".into(),
+        items: vec![
+            gpui_kit::MenuItem::action("隐藏 Course Share", Hide),
+            gpui_kit::MenuItem::action("隐藏其他", HideOthers),
+            gpui_kit::MenuItem::separator(),
+            gpui_kit::MenuItem::action("退出 Course Share", Quit),
+        ],
+        disabled: false,
+    }]);
+    // Closing the only window ends the app instead of leaving it running
+    // with nothing on screen.
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
 
 fn main() {
     if web::is_web() {
@@ -49,6 +80,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            install_app_menu(cx);
             crate::theme::apply(&crate::config::AppConfig::load().theme, cx);
             #[cfg(feature = "devtools")]
             gpui_devtools::init(cx);

@@ -221,11 +221,13 @@ pub fn list_courses(http: &Http) -> Result<Vec<Course>> {
 
     let mut courses = Vec::new();
     let mut seen = HashSet::new();
-    for group in groups.iter().take(12) {
-        let url = format!("{COURSE_PORTAL}?tab_tab_group_id={group}");
-        let Ok(page) = http.get_follow(&url, 12) else {
-            continue;
-        };
+    let groups: Vec<String> = groups.into_iter().take(12).collect();
+    // Fetch the tab pages concurrently, then parse them in the original order
+    // so de-duplication keeps preferring the earlier tabs.
+    let pages = crate::par::map_limit(&groups, 6, |group| {
+        http.get_follow(&format!("{COURSE_PORTAL}?tab_tab_group_id={group}"), 12)
+    });
+    for page in pages.into_iter().flatten() {
         if !page.is_success() {
             continue;
         }
@@ -405,6 +407,26 @@ pub fn list_replays(http: &Http, course: &Course) -> Result<Vec<Replay>> {
     // Resolve media through the real player flow (playVideo -> casapi -> player
     // auth_data -> courseapi schedule detail). Cap the eager pass to keep huge
     // course lists responsive; downloads retry lazily for the rest.
+    let targets: Vec<usize> = replays
+        .iter()
+        .enumerate()
+        .filter(|(_, replay)| replay.media.is_empty() && !replay.page_url.is_empty())
+        .map(|(index, _)| index)
+        .take(30)
+        .collect();
+    let snapshot: Vec<Replay> = targets.iter().map(|&index| replays[index].clone()).collect();
+    // Each resolution is a chain of several requests; run a few at once
+    // instead of strictly one after another.
+    let resolved = crate::par::map_limit(&snapshot, 4, |replay| {
+        let mut replay = replay.clone();
+        let _ = crate::onlineroomse::resolve_via_player(http, &mut replay);
+        replay
+    });
+    for (index, replay) in targets.into_iter().zip(resolved) {
+        replays[index] = replay;
+    }
+    // The player auth occasionally rejects concurrent requests; give the
+    // misses one more sequential try.
     for replay in replays.iter_mut().take(30) {
         if replay.media.is_empty() && !replay.page_url.is_empty() {
             let _ = crate::onlineroomse::resolve_via_player(http, replay);
@@ -812,5 +834,41 @@ mod tests {
         sort_replays(&mut replays);
         let ids: Vec<&str> = replays.iter().map(|r| r.replay_id.as_str()).collect();
         assert_eq!(ids, vec!["10", "2", "1"]);
+    }
+}
+
+#[cfg(test)]
+mod live_bench {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    /// COURSE_SHARE_BENCH_COURSE=机器学习 cargo test --release live_list_replays_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_list_replays_speed() {
+        let wanted = std::env::var("COURSE_SHARE_BENCH_COURSE").unwrap();
+        let path = std::env::temp_dir().join(format!("course-share-bench-{}.json", std::process::id()));
+        std::fs::copy(crate::config::AppConfig::cookie_path(), &path).unwrap();
+        let http = Http::new(&path).unwrap();
+        for serial in [true, false] {
+            crate::par::FORCE_SERIAL.store(serial, Ordering::Relaxed);
+            let mode = if serial { "串行" } else { "并行" };
+            let started = Instant::now();
+            let courses = list_courses(&http).unwrap();
+            let courses_secs = started.elapsed().as_secs_f64();
+            let course = courses.iter().find(|c| c.name.contains(&wanted)).expect("course").clone();
+            let started = Instant::now();
+            let replays = list_replays(&http, &course).unwrap();
+            let with_media = replays.iter().filter(|r| !r.media.is_empty()).count();
+            println!(
+                "{mode}: 课程列表 {} 门 {courses_secs:.1}s；《{}》回放 {} 条（有地址 {with_media}）{:.1}s",
+                courses.len(),
+                course.name,
+                replays.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

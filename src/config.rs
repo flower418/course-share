@@ -5,8 +5,6 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
-    #[serde(default = "default_backend")]
-    pub backend_url: String,
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
     #[serde(default = "default_ffmpeg")]
@@ -15,13 +13,15 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    /// Courses the user marked "不感兴趣"; hidden everywhere in the app.
     #[serde(default)]
-    pub starred_courses: Vec<String>,
+    pub hidden_courses: Vec<HiddenCourse>,
 }
 
-fn default_backend() -> String {
-    std::env::var("COURSE_SHARE_BACKEND")
-        .unwrap_or_else(|_| "http://10.129.241.188:18080".to_string())
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HiddenCourse {
+    pub key: String,
+    pub name: String,
 }
 
 fn default_download_dir() -> String {
@@ -48,17 +48,23 @@ fn default_auto_update() -> bool {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            backend_url: default_backend(),
             download_dir: default_download_dir(),
             ffmpeg: default_ffmpeg(),
             theme: default_theme(),
             auto_update: default_auto_update(),
-            starred_courses: Vec::new(),
+            hidden_courses: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn is_course_hidden(&self, key: &str, name: &str) -> bool {
+        let name = name.trim();
+        self.hidden_courses.iter().any(|hidden| {
+            hidden.key == key || (!name.is_empty() && hidden.name.trim() == name)
+        })
+    }
+
     pub fn config_dir() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -156,4 +162,31 @@ fn shellexpand_home(value: &str) -> String {
         }
     }
     value.to_string()
+}
+
+#[cfg(test)]
+mod hidden_course_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_course_matches_by_key_or_name() {
+        let mut config = AppConfig::default();
+        config.hidden_courses.push(HiddenCourse {
+            key: "id:_107279_1".to_string(),
+            name: "复变函数".to_string(),
+        });
+        // Same key, or the same course under a different id.
+        assert!(config.is_course_hidden("id:_107279_1", ""));
+        assert!(config.is_course_hidden("id:haoxue-209000", " 复变函数 "));
+        assert!(!config.is_course_hidden("id:haoxue-1", "实变函数"));
+        assert!(!config.is_course_hidden("id:other", ""));
+    }
+
+    #[test]
+    fn old_config_with_starred_courses_still_loads() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"starred_courses":["id:x"],"theme":"dark"}"#).unwrap();
+        assert_eq!(config.theme, "dark");
+        assert!(config.hidden_courses.is_empty());
+    }
 }

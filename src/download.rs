@@ -509,6 +509,9 @@ fn prepare_hls(
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<(usize, String)>> = Mutex::new(None);
     let started = Instant::now();
+    // Milliseconds since `started` of the last progress event, shared by all
+    // workers so the UI gets ~4 updates a second instead of one per worker.
+    let last_emit_ms = AtomicU64::new(0);
     let workers = (total - initial_ready).min(SEGMENT_CONCURRENCY);
     let lanes: Vec<Http> = (0..workers.min(SEGMENT_CLIENT_LANES))
         .map(|lane| {
@@ -542,8 +545,8 @@ fn prepare_hls(
             let failure = &failure;
             let started = started;
             let control = control;
+            let last_emit_ms = &last_emit_ms;
             scope.spawn(move || {
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
                 loop {
                     if control.aborted() {
                         break;
@@ -567,7 +570,13 @@ fn prepare_hls(
                             }
                             bytes_done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                            if last_emit.elapsed() >= Duration::from_millis(150) {
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            let last = last_emit_ms.load(Ordering::Relaxed);
+                            if now_ms >= last + 250
+                                && last_emit_ms
+                                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                    .is_ok()
+                            {
                                 let elapsed = started.elapsed().as_secs_f64().max(0.001);
                                 let speed =
                                     (bytes_done.load(Ordering::Relaxed) as f64 / elapsed) as u64;
@@ -585,7 +594,6 @@ fn prepare_hls(
                                     &detail,
                                     false,
                                 );
-                                last_emit = Instant::now();
                             }
                         }
                         Err(error) => {

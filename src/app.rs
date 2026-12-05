@@ -3,13 +3,10 @@ use crate::blackboard::{self, Course, Replay};
 use crate::config::AppConfig;
 use crate::download::{DownloadControl, DownloadEvent};
 use crate::http::Http;
-use crate::media::{self, MediaCandidate};
-use crate::share::{CourseFacets, CourseGroup, Share, ShareClient};
-use crate::replay_table::{CourseReplayDelegate, PlazaReplayDelegate};
+use crate::media;
+use crate::replay_table::CourseReplayDelegate;
 use crate::smooth_scroll::SmoothTarget;
-use gpui_component::input::{InputEvent, InputState};
-use gpui_component::select::{SearchableVec, SelectEvent, SelectState};
-use gpui_component::IndexPath;
+use gpui_component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{px, Context, Entity, Pixels, ScrollHandle, Task, UniformListScrollHandle, Window};
 use std::collections::{HashMap, HashSet};
@@ -18,39 +15,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
-use url::Url;
-
-const PLAZA_PAGE_SIZE: usize = 200;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PlazaFilters {
-    pub(crate) term: String,
-    pub(crate) college: String,
-    pub(crate) schedule_type: String,
-}
-
-pub(crate) type PlazaSelectState = Entity<SelectState<SearchableVec<String>>>;
-
-#[derive(Clone, Copy)]
-enum PlazaFilterKind {
-    Term,
-    College,
-    Schedule,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Courses,
-    Plaza,
+    AllCourses,
     Settings,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NavState {
-    tab: Tab,
-    selected_course: Option<usize>,
-    favorite_selected: Option<String>,
-    plaza_selected_course: Option<String>,
+    pub(crate) tab: Tab,
+    pub(crate) selected_course: Option<usize>,
+    pub(crate) catalog_open: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +39,6 @@ pub enum LoginMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
     Courses,
-    Favorites,
 }
 
 enum HaoxueFetch {
@@ -104,8 +80,6 @@ pub struct AppState {
     pub(crate) username: Entity<InputState>,
     pub(crate) password: Entity<InputState>,
     pub(crate) cookie_input: Entity<InputState>,
-    pub(crate) plaza_search: Entity<InputState>,
-    pub(crate) backend_input: Entity<InputState>,
     pub(crate) download_dir_input: Entity<InputState>,
     pub(crate) ffmpeg_input: Entity<InputState>,
     pub(crate) verification_input: Entity<InputState>,
@@ -113,14 +87,8 @@ pub struct AppState {
     pub(crate) captcha_path: Option<PathBuf>,
     pub(crate) course_scroll: UniformListScrollHandle,
     pub(crate) replay_scroll: UniformListScrollHandle,
-    pub(crate) favorite_scroll: UniformListScrollHandle,
-    pub(crate) plaza_grid_scroll: gpui_kit::base::VirtualListScrollHandle,
-    pub(crate) plaza_detail_scroll: UniformListScrollHandle,
     pub(crate) collapsed_terms: HashSet<String>,
     pub(crate) collapsed_sections: HashSet<String>,
-    pub(crate) starred_courses: HashSet<String>,
-    pub(crate) favorite_selected: Option<String>,
-    pub(crate) plaza_selected_course: Option<String>,
     pub(crate) busy: bool,
     pub(crate) downloading: bool,
     pub(crate) active_downloads: HashSet<String>,
@@ -131,25 +99,34 @@ pub struct AppState {
     pub(crate) replays: Vec<Replay>,
     pub(crate) course_table: Option<Entity<gpui_component::table::TableState<CourseReplayDelegate>>>,
     pub(crate) course_table_key: String,
-    pub(crate) plaza_table: Option<Entity<gpui_component::table::TableState<PlazaReplayDelegate>>>,
-    pub(crate) plaza_table_key: String,
     pub(crate) replays_loading: bool,
+    /// 全部课程: the school-wide catalog for `catalog_term`.
+    pub(crate) catalog: Vec<crate::catalog::CatalogCourse>,
+    pub(crate) catalog_term: String,
+    pub(crate) catalog_loaded: bool,
+    pub(crate) catalog_syncing: bool,
+    pub(crate) catalog_synced_at: i64,
+    pub(crate) catalog_search: Entity<InputState>,
+    pub(crate) catalog_scroll: UniformListScrollHandle,
+    /// The catalog course whose replays are shown (by `CatalogCourse::key`).
+    pub(crate) catalog_open: Option<String>,
+    pub(crate) catalog_replays: Vec<Replay>,
+    pub(crate) catalog_replays_loading: bool,
+    pub(crate) catalog_kind: crate::ui_catalog::StudentKind,
+    pub(crate) catalog_college: String,
+    pub(crate) catalog_only_recorded: bool,
+    pub(crate) catalog_term_select: Option<crate::ui_catalog::CatalogSelect>,
+    pub(crate) catalog_college_select: Option<crate::ui_catalog::CatalogSelect>,
+    /// Courses whose college / lesson count were read in the running sync.
+    pub(crate) catalog_progress: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) replays_loading_label: String,
     pub(crate) pending_haoxue_course: Option<Course>,
-    pub(crate) plaza_courses: Vec<CourseGroup>,
-    pub(crate) plaza_shares: Vec<Share>,
-    pub(crate) plaza_detail_loading: bool,
-    pub(crate) plaza_refreshing: bool,
-    pub(crate) favorite_shares: Vec<Share>,
-    pub(crate) plaza_loading_more: bool,
-    pub(crate) plaza_has_more: bool,
-    pub(crate) plaza_total: usize,
-    pub(crate) plaza_scrolled: bool,
-    pub(crate) plaza_filters: PlazaFilters,
-    pub(crate) plaza_facets: CourseFacets,
-    pub(crate) plaza_term_select: Option<PlazaSelectState>,
-    pub(crate) plaza_college_select: Option<PlazaSelectState>,
-    pub(crate) plaza_schedule_select: Option<PlazaSelectState>,
+    /// Replays ticked in the current course's table (by `Replay::identity`).
+    pub(crate) selected_replays: HashSet<String>,
+    /// Download folders as last read from disk. Rendering asks for every
+    /// visible row whether it is downloaded; without this each repaint did a
+    /// `read_dir` per row.
+    dir_cache: std::cell::RefCell<HashMap<PathBuf, (std::time::Instant, std::rc::Rc<Vec<media::DirEntryInfo>>)>>,
     pub(crate) update_info: Option<crate::update::UpdateInfo>,
     pub(crate) update_dismissed: bool,
     pub(crate) update_busy: bool,
@@ -176,7 +153,6 @@ impl AppState {
         // the `_录播回放` subfolder.
         media::flatten_legacy_dirs(&config.download_path());
         let credentials = crate::config::Credentials::load();
-        let starred_courses: HashSet<String> = config.starred_courses.iter().cloned().collect();
         let username = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("学号")
@@ -191,14 +167,6 @@ impl AppState {
         let cookie_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴 Cookie：name=value; name2=value2")
         });
-        let plaza_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索课程或教师")
-        });
-        let backend_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("后端地址")
-                .default_value(config.backend_url.clone())
-        });
         let download_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("下载目录")
@@ -209,13 +177,16 @@ impl AppState {
                 .placeholder("留空自动")
                 .default_value(config.ffmpeg.clone())
         });
+        let catalog_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索课程、老师或院系")
+        });
         let verification_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入验证码")
         });
         let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadEvent>();
         let scheduler = crate::download_manager::DownloadScheduler::new(download_tx);
 
-        let mut app = Self {
+        let app = Self {
             http: None,
             config,
             tab: Tab::Courses,
@@ -225,8 +196,6 @@ impl AppState {
             username,
             password,
             cookie_input,
-            plaza_search,
-            backend_input,
             download_dir_input,
             ffmpeg_input,
             verification_input,
@@ -234,14 +203,8 @@ impl AppState {
             captcha_path: None,
             course_scroll: UniformListScrollHandle::new(),
             replay_scroll: UniformListScrollHandle::new(),
-            favorite_scroll: UniformListScrollHandle::new(),
-            plaza_grid_scroll: gpui_kit::base::VirtualListScrollHandle::new(),
-            plaza_detail_scroll: UniformListScrollHandle::new(),
             collapsed_terms: HashSet::new(),
-            collapsed_sections: HashSet::from(["favorites".to_string()]),
-            starred_courses,
-            favorite_selected: None,
-            plaza_selected_course: None,
+            collapsed_sections: HashSet::new(),
             busy: false,
             downloading: false,
             active_downloads: HashSet::new(),
@@ -252,25 +215,27 @@ impl AppState {
             replays: Vec::new(),
             course_table: None,
             course_table_key: String::new(),
-            plaza_table: None,
-            plaza_table_key: String::new(),
             replays_loading: false,
+            catalog: Vec::new(),
+            catalog_term: crate::cli::current_term(),
+            catalog_loaded: false,
+            catalog_syncing: false,
+            catalog_synced_at: 0,
+            catalog_search,
+            catalog_scroll: UniformListScrollHandle::new(),
+            catalog_open: None,
+            catalog_replays: Vec::new(),
+            catalog_replays_loading: false,
+            catalog_kind: crate::ui_catalog::StudentKind::All,
+            catalog_college: String::new(),
+            catalog_only_recorded: true,
+            catalog_term_select: None,
+            catalog_college_select: None,
+            catalog_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             replays_loading_label: "正在加载回放…".to_string(),
             pending_haoxue_course: None,
-            plaza_courses: Vec::new(),
-            plaza_shares: Vec::new(),
-            plaza_detail_loading: false,
-            plaza_refreshing: false,
-            favorite_shares: Vec::new(),
-            plaza_loading_more: false,
-            plaza_has_more: false,
-            plaza_total: 0,
-            plaza_scrolled: false,
-            plaza_filters: PlazaFilters::default(),
-            plaza_facets: CourseFacets::default(),
-            plaza_term_select: None,
-            plaza_college_select: None,
-            plaza_schedule_select: None,
+            selected_replays: HashSet::new(),
+            dir_cache: Default::default(),
             update_info: None,
             update_dismissed: false,
             update_busy: false,
@@ -289,38 +254,46 @@ impl AppState {
             smooth_scroll_task: None,
         };
         cx.subscribe_in(
-            &app.plaza_search,
+            &app.catalog_search,
             window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.refresh_plaza(window, cx);
+            |this, _input, event: &gpui_component::input::InputEvent, _window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    this.catalog_scroll = UniformListScrollHandle::new();
+                    cx.notify();
                 }
             },
         )
         .detach();
-        app.rebuild_plaza_selects(window, cx);
+        // Apply every queued download event in one update and repaint once:
+        // with dozens of segment workers reporting progress, handling events
+        // one by one repainted the window hundreds of times a second.
         cx.spawn_in(window, async move |this, cx| loop {
-            match download_rx.try_recv() {
-                Ok(event) => {
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        this.on_download_event(event);
-                        cx.notify();
-                    });
+            let mut batch = Vec::new();
+            let mut disconnected = false;
+            loop {
+                match download_rx.try_recv() {
+                    Ok(event) => batch.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                Err(TryRecvError::Empty) => {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(120))
-                        .await;
-                }
-                Err(TryRecvError::Disconnected) => break,
             }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| loop {
+            if !batch.is_empty() {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    for event in batch {
+                        this.on_download_event(event);
+                    }
+                    cx.notify();
+                });
+            }
+            if disconnected {
+                break;
+            }
             cx.background_executor()
-                .timer(Duration::from_millis(250))
+                .timer(Duration::from_millis(120))
                 .await;
-            let _ = this.update(cx, |this, cx| this.poll_plaza_scroll(cx));
         })
         .detach();
         app
@@ -460,7 +433,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn run_blocking<T, F, A>(&mut self, window: &mut Window, cx: &mut Context<Self>, work: F, apply: A)
+    pub(crate) fn run_blocking<T, F, A>(&mut self, window: &mut Window, cx: &mut Context<Self>, work: F, apply: A)
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
@@ -490,6 +463,7 @@ impl AppState {
         .detach();
     }
 
+    #[cfg_attr(debug_assertions, allow(dead_code))]
     fn run_background<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
     where
         T: Send + 'static,
@@ -816,19 +790,9 @@ impl AppState {
         self.http = None;
         self.courses.clear();
         self.replays.clear();
-        self.plaza_courses.clear();
-        self.plaza_shares.clear();
-        self.plaza_detail_loading = false;
-        self.favorite_shares.clear();
-        self.plaza_loading_more = false;
-        self.plaza_has_more = false;
-        self.plaza_total = 0;
         self.selected_course = None;
-        self.plaza_selected_course = None;
-        self.plaza_scrolled = false;
-        self.favorite_selected = None;
         self.collapsed_terms.clear();
-        self.collapsed_sections = HashSet::from(["favorites".to_string()]);
+        self.collapsed_sections.clear();
         self.nav_history.clear();
         self.nav_index = 0;
         self.smooth_target = None;
@@ -859,11 +823,12 @@ impl AppState {
                 this.busy = false;
                 match result {
                     Ok(courses) => {
-                        this.status = format!("共 {} 门课程", courses.len());
                         this.courses = courses;
-                        let first = this.courses.first().cloned();
-                        if let Some(course) = first {
-                            this.selected_course = Some(0);
+                        this.status = format!("共 {} 门课程", this.visible_course_count());
+                        let first = this.first_visible_course();
+                        if let Some(index) = first {
+                            let course = this.courses[index].clone();
+                            this.selected_course = Some(index);
                             this.load_replays_for(course, window, cx);
                         } else {
                             this.selected_course = None;
@@ -888,8 +853,7 @@ impl AppState {
             NavState {
                 tab: Tab::Courses,
                 selected_course: Some(index),
-                favorite_selected: None,
-                plaza_selected_course: None,
+                catalog_open: None,
             },
             window,
             cx,
@@ -901,7 +865,7 @@ impl AppState {
             return;
         };
         self.selected_course = Some(index);
-        self.favorite_selected = None;
+        self.selected_replays.clear();
         self.replay_scroll = UniformListScrollHandle::new();
         self.load_replays_for(course, window, cx);
         cx.notify();
@@ -1148,13 +1112,27 @@ impl AppState {
         media::course_dir(&self.config.download_path(), &replay.course_name)
     }
 
+    fn dir_listing(&self, dir: &PathBuf) -> std::rc::Rc<Vec<media::DirEntryInfo>> {
+        const FRESH_FOR: Duration = Duration::from_millis(1500);
+        let mut cache = self.dir_cache.borrow_mut();
+        if let Some((read_at, entries)) = cache.get(dir) {
+            if read_at.elapsed() < FRESH_FOR {
+                return entries.clone();
+            }
+        }
+        let entries = std::rc::Rc::new(media::list_dir(dir));
+        cache.insert(dir.clone(), (std::time::Instant::now(), entries.clone()));
+        entries
+    }
+
+    fn invalidate_dir_cache(&self) {
+        self.dir_cache.borrow_mut().clear();
+    }
+
     pub(crate) fn replay_downloaded(&self, replay: &Replay) -> bool {
-        media::find_downloaded(
-            &self.replay_output_dir(replay),
-            &replay.sub_title,
-            &replay.lecturer,
-        )
-        .is_some()
+        let dir = self.replay_output_dir(replay);
+        let entries = self.dir_listing(&dir);
+        media::find_downloaded_in(&dir, &entries, &replay.sub_title, &replay.lecturer).is_some()
     }
 
     pub(crate) fn replay_in_progress(&self, replay: &Replay) -> bool {
@@ -1162,58 +1140,9 @@ impl AppState {
     }
 
     pub(crate) fn replay_has_cache(&self, replay: &Replay) -> bool {
-        media::find_in_progress(
-            &self.replay_output_dir(replay),
-            &replay.sub_title,
-            &replay.lecturer,
-        )
-    }
-
-    pub(crate) fn preview_replay(&mut self, replay: Replay, cx: &mut Context<Self>) {
-        let Some(http) = self.http.clone() else {
-            self.error = Some("请先登录".to_string());
-            cx.notify();
-            return;
-        };
-        let Some(candidate) = replay.media.first() else {
-            self.error = Some("该回放没有可用媒体地址".to_string());
-            cx.notify();
-            return;
-        };
-        match crate::preview::open(http, replay.display_title(), candidate.url.clone()) {
-            Ok(()) => {
-                self.error = None;
-                self.status = "已在系统浏览器打开预览".to_string();
-            }
-            Err(error) => {
-                self.error = Some(format!("打开预览失败：{error:#}"));
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn preview_share(&mut self, share: Share, cx: &mut Context<Self>) {
-        let Some(http) = self.http.clone() else {
-            self.error = Some("请先登录".to_string());
-            cx.notify();
-            return;
-        };
-        if share.m3u8_url.is_empty() {
-            self.error = Some("这条分享没有媒体地址".to_string());
-            cx.notify();
-            return;
-        }
-        let title = format!("{} · {}", share.course_name, share.replay_title);
-        match crate::preview::open(http, title, share.m3u8_url.clone()) {
-            Ok(()) => {
-                self.error = None;
-                self.status = "已在系统浏览器打开预览".to_string();
-            }
-            Err(error) => {
-                self.error = Some(format!("打开预览失败：{error:#}"));
-            }
-        }
-        cx.notify();
+        let dir = self.replay_output_dir(replay);
+        let entries = self.dir_listing(&dir);
+        media::find_in_progress_in(&dir, &entries, &replay.sub_title, &replay.lecturer)
     }
 
     pub(crate) fn download_replay(
@@ -1235,21 +1164,48 @@ impl AppState {
         self.download_many(vec![replay], window, cx);
     }
 
-    pub(crate) fn download_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Repaint the replay tables: their rows read the selection from here.
+    fn notify_tables(&self, cx: &mut Context<Self>) {
+        if let Some(table) = &self.course_table {
+            table.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_replays_selected(
+        &mut self,
+        ids: Vec<String>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for id in ids {
+            if selected {
+                self.selected_replays.insert(id);
+            } else {
+                self.selected_replays.remove(&id);
+            }
+        }
+        self.notify_tables(cx);
+    }
+
+    /// Download the ticked replays of the current course, skipping ones that
+    /// are already downloaded or downloading.
+    pub(crate) fn download_selected_replays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending: Vec<Replay> = self
-            .replays
+            .current_replays()
             .iter()
-            .filter(|replay| {
-                !self.replay_downloaded(replay) && !self.replay_in_progress(replay)
-            })
+            .filter(|replay| self.selected_replays.contains(&replay.identity()))
+            .filter(|replay| !self.replay_downloaded(replay) && !self.replay_in_progress(replay))
             .cloned()
             .collect();
+        self.selected_replays.clear();
         if pending.is_empty() {
-            self.status = "当前课程的回放已全部下载或正在下载".to_string();
-            cx.notify();
+            self.status = "选中的回放都已下载或正在下载".to_string();
+            self.notify_tables(cx);
             return;
         }
         self.download_many(pending, window, cx);
+        self.notify_tables(cx);
     }
 
     fn download_many(
@@ -1446,6 +1402,10 @@ impl AppState {
     }
 
     fn on_download_event(&mut self, event: DownloadEvent) {
+        if !matches!(event, DownloadEvent::Progress { .. }) {
+            // A replay finished, paused or failed: its files changed on disk.
+            self.invalidate_dir_cache();
+        }
         match event {
             DownloadEvent::Progress {
                 attempt,
@@ -1558,382 +1518,17 @@ impl AppState {
         }
     }
 
-    pub(crate) fn share_course(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(http) = self.http.clone() else {
-            self.error = Some("请先登录".to_string());
-            cx.notify();
-            return;
-        };
-        let Some(course) = self.selected_course().cloned() else {
-            self.error = Some("请先选择课程".to_string());
-            cx.notify();
-            return;
-        };
-        if self.replays.is_empty() {
-            self.status = "当前课程没有可发布的回放".to_string();
-            cx.notify();
-            return;
-        }
-        let backend = self.config.backend_url.clone();
-        let uploader = self.username.read(cx).value().trim().to_string();
-        let uploader = if uploader.is_empty() {
-            "anonymous".to_string()
-        } else {
-            uploader
-        };
-        let replays = self.replays.clone();
-        self.busy = true;
-        self.error = None;
-        self.status = "正在发布本课程回放到广场…".to_string();
-        cx.notify();
-        self.run_blocking(
-            window,
-            cx,
-            move || -> anyhow::Result<(usize, Vec<String>)> {
-                let client = ShareClient::new(&backend)?;
-                let mut published = 0usize;
-                let mut errors = Vec::new();
-                for mut replay in replays {
-                    if replay.media.is_empty() {
-                        if let Err(error) = blackboard::resolve_media(&http, &mut replay) {
-                            errors.push(format!("{}: {error:#}", replay.sub_title));
-                            continue;
-                        }
-                    }
-                    let Some(share) = Share::from_replay(&course, &replay, &uploader) else {
-                        errors.push(format!("{}: 没有可分享的媒体地址", replay.sub_title));
-                        continue;
-                    };
-                    match client.publish(&share) {
-                        Ok(_) => published += 1,
-                        Err(error) => errors.push(format!("{}: {error:#}", replay.sub_title)),
-                    }
-                }
-                Ok((published, errors))
-            },
-            |this, result, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok((published, errors)) => {
-                        if published > 0 {
-                            this.status = if errors.is_empty() {
-                                format!("已发布 {published} 条回放到广场")
-                            } else {
-                                format!("已发布 {published} 条回放，{} 条失败", errors.len())
-                            };
-                            this.error = None;
-                            this.refresh_plaza(window, cx);
-                        } else {
-                            this.error = Some(if errors.is_empty() {
-                                "没有发布任何回放".to_string()
-                            } else {
-                                errors.join("\n")
-                            });
-                            this.status = "发布失败".to_string();
-                        }
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("{error:#}"));
-                        this.status = "发布失败".to_string();
-                    }
-                }
-            },
-        );
-    }
-
-    fn make_plaza_select(
-        &mut self,
-        options: Vec<String>,
-        current_label: String,
-        all_label: &'static str,
-        kind: PlazaFilterKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> PlazaSelectState {
-        let selected_index = options
-            .iter()
-            .position(|option| option == &current_label)
-            .map(IndexPath::new);
-        let state = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(options), selected_index, window, cx).searchable(true)
-        });
-        cx.subscribe_in(
-            &state,
-            window,
-            move |this, _state, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                let SelectEvent::Confirm(value) = event;
-                let selected = value.clone().unwrap_or_else(|| all_label.to_string());
-                let mapped = if selected == all_label {
-                    String::new()
-                } else if matches!(kind, PlazaFilterKind::Schedule) {
-                    this.plaza_facets
-                        .schedule_types
-                        .iter()
-                        .find(|option| option.label == selected)
-                        .map(|option| option.value.clone())
-                        .unwrap_or_default()
-                } else {
-                    selected
-                };
-                let current = match kind {
-                    PlazaFilterKind::Term => &mut this.plaza_filters.term,
-                    PlazaFilterKind::College => &mut this.plaza_filters.college,
-                    PlazaFilterKind::Schedule => &mut this.plaza_filters.schedule_type,
-                };
-                if *current != mapped {
-                    *current = mapped;
-                    cx.defer_in(window, |this, window, cx| this.refresh_plaza(window, cx));
-                }
-            },
-        )
-        .detach();
-        state
-    }
-
-    pub(crate) fn rebuild_plaza_selects(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut term_options = vec!["全部学期".to_string()];
-        term_options.extend(self.plaza_facets.terms.iter().cloned());
-        let mut college_options = vec!["全部学院".to_string()];
-        college_options.extend(self.plaza_facets.colleges.iter().cloned());
-        let mut schedule_options = vec!["全部课表".to_string()];
-        schedule_options.extend(
-            self.plaza_facets
-                .schedule_types
-                .iter()
-                .map(|option| option.label.clone()),
-        );
-
-        if !self.plaza_filters.term.is_empty()
-            && !term_options
-                .iter()
-                .any(|option| option == &self.plaza_filters.term)
-        {
-            self.plaza_filters.term.clear();
-        }
-        if !self.plaza_filters.college.is_empty()
-            && !college_options
-                .iter()
-                .any(|option| option == &self.plaza_filters.college)
-        {
-            self.plaza_filters.college.clear();
-        }
-        if !self.plaza_filters.schedule_type.is_empty()
-            && !self
-                .plaza_facets
-                .schedule_types
-                .iter()
-                .any(|option| option.value == self.plaza_filters.schedule_type)
-        {
-            self.plaza_filters.schedule_type.clear();
-        }
-
-        let term_current = if self.plaza_filters.term.is_empty() {
-            "全部学期".to_string()
-        } else {
-            self.plaza_filters.term.clone()
-        };
-        let college_current = if self.plaza_filters.college.is_empty() {
-            "全部学院".to_string()
-        } else {
-            self.plaza_filters.college.clone()
-        };
-        let schedule_current = if self.plaza_filters.schedule_type.is_empty() {
-            "全部课表".to_string()
-        } else {
-            self.plaza_facets
-                .schedule_types
-                .iter()
-                .find(|option| option.value == self.plaza_filters.schedule_type)
-                .map(|option| option.label.clone())
-                .unwrap_or_else(|| "全部课表".to_string())
-        };
-
-        self.plaza_term_select = Some(self.make_plaza_select(
-            term_options,
-            term_current,
-            "全部学期",
-            PlazaFilterKind::Term,
-            window,
-            cx,
-        ));
-        self.plaza_college_select = Some(self.make_plaza_select(
-            college_options,
-            college_current,
-            "全部学院",
-            PlazaFilterKind::College,
-            window,
-            cx,
-        ));
-        self.plaza_schedule_select = Some(self.make_plaza_select(
-            schedule_options,
-            schedule_current,
-            "全部课表",
-            PlazaFilterKind::Schedule,
-            window,
-            cx,
-        ));
-    }
-
-    pub(crate) fn refresh_plaza(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.plaza_selected_course = None;
-        self.plaza_grid_scroll = gpui_kit::base::VirtualListScrollHandle::new();
-        self.plaza_detail_scroll = UniformListScrollHandle::new();
-        self.plaza_scrolled = false;
-        self.plaza_loading_more = false;
-        let query = self.plaza_search.read(cx).value().trim().to_string();
-        let filters = self.plaza_filters.clone();
-        let backend = self.config.backend_url.clone();
-        self.busy = true;
-        self.error = None;
-        self.status = "加载广场…".to_string();
-        cx.notify();
-        self.run_blocking(
-            window,
-            cx,
-            move || -> anyhow::Result<(CourseFacets, Vec<CourseGroup>, usize)> {
-                let client = ShareClient::new(&backend)?;
-                let facets = client.course_facets().unwrap_or_default();
-                let (courses, total) = client.list_courses_page(
-                    &query,
-                    &filters.term,
-                    &filters.college,
-                    &filters.schedule_type,
-                    PLAZA_PAGE_SIZE,
-                    0,
-                )?;
-                Ok((facets, courses, total))
-            },
-            |this, result, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok((facets, courses, total)) => {
-                        this.plaza_facets = facets;
-                        this.rebuild_plaza_selects(window, cx);
-                        this.plaza_courses = courses;
-                        this.plaza_total = total;
-                        this.plaza_has_more = this.plaza_courses.len() < total;
-                        this.status = format!("广场 {} 门课程", total);
-                    }
-                    Err(error) => {
-                        this.plaza_courses.clear();
-                        this.plaza_has_more = false;
-                        this.error = Some(format!("{error:#}"));
-                        this.status = "广场加载失败".to_string();
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    pub(crate) fn load_more_plaza(&mut self, cx: &mut Context<Self>) {
-        if self.plaza_loading_more || !self.plaza_has_more || self.busy {
-            return;
-        }
-        let query = self.plaza_search.read(cx).value().trim().to_string();
-        let filters = self.plaza_filters.clone();
-        let backend = self.config.backend_url.clone();
-        let offset = self.plaza_courses.len();
-        let query_for_work = query.clone();
-        let filters_for_work = filters.clone();
-        self.plaza_loading_more = true;
-        cx.notify();
-        self.run_background(
-            cx,
-            move || {
-                ShareClient::new(&backend)?.list_courses_page(
-                    &query_for_work,
-                    &filters_for_work.term,
-                    &filters_for_work.college,
-                    &filters_for_work.schedule_type,
-                    PLAZA_PAGE_SIZE,
-                    offset,
-                )
-            },
-            move |this, result, cx| {
-                this.plaza_loading_more = false;
-                let current_query = this.plaza_search.read(cx).value().trim().to_string();
-                if current_query != query || this.plaza_filters != filters {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok((page, total)) => {
-                        let before = this.plaza_courses.len();
-                        for course in page {
-                            if !this
-                                .plaza_courses
-                                .iter()
-                                .any(|existing| existing.key == course.key)
-                            {
-                                this.plaza_courses.push(course);
-                            }
-                        }
-                        this.plaza_total = total;
-                        this.plaza_has_more =
-                            this.plaza_courses.len() < total && this.plaza_courses.len() > before;
-                        this.status = format!("广场 {} 门课程", total);
-                    }
-                    Err(error) => {
-                        this.plaza_has_more = false;
-                        this.error = Some(format!("加载更多失败：{error:#}"));
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn poll_plaza_scroll(&mut self, cx: &mut Context<Self>) {
-        let target = SmoothTarget::virtual_list(&self.plaza_grid_scroll);
-        let (current, min) = target.offset_bounds();
-        let scrolled = current < px(-4.0);
-        if scrolled != self.plaza_scrolled {
-            self.plaza_scrolled = scrolled;
-            cx.notify();
-        }
-        if self.tab == Tab::Plaza
-            && self.plaza_selected_course.is_none()
-            && self.plaza_has_more
-            && !self.plaza_loading_more
-            && !self.busy
-            && min < px(0.0)
-            && current - min < px(240.0)
-        {
-            self.load_more_plaza(cx);
-        }
-    }
-
-    pub(crate) fn scroll_plaza_top(&mut self, cx: &mut Context<Self>) {
-        let target = SmoothTarget::virtual_list(&self.plaza_grid_scroll);
-        self.scroll_target_to_top("plaza-grid", target, cx);
-    }
-
     pub(crate) fn toggle_sidebar_section(
         &mut self,
         section: SidebarSection,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = match section {
             SidebarSection::Courses => "courses",
-            SidebarSection::Favorites => "favorites",
         };
-        let was_collapsed = self.collapsed_sections.remove(key);
-        if !was_collapsed {
+        if !self.collapsed_sections.remove(key) {
             self.collapsed_sections.insert(key.to_string());
-        } else if section == SidebarSection::Favorites
-            && self.favorite_shares.is_empty()
-            && !self.busy
-        {
-            self.refresh_shares(window, cx);
         }
         cx.notify();
     }
@@ -1942,12 +1537,11 @@ impl AppState {
         NavState {
             tab: self.tab,
             selected_course: self.selected_course,
-            favorite_selected: self.favorite_selected.clone(),
-            plaza_selected_course: self.plaza_selected_course.clone(),
+            catalog_open: self.catalog_open.clone(),
         }
     }
 
-    fn navigate_to(&mut self, next: NavState, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_to(&mut self, next: NavState, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_nav();
         if next == current {
             return;
@@ -1992,47 +1586,28 @@ impl AppState {
         self.tab = state.tab;
         match state.tab {
             Tab::Courses => {
-                if let Some(key) = state.favorite_selected {
-                    if self.favorite_selected.as_deref() != Some(key.as_str()) {
-                        self.show_favorite(key, window, cx);
-                    }
-                } else if let Some(index) = state.selected_course {
-                    if self.selected_course != Some(index) || self.favorite_selected.is_some() {
+                if let Some(index) = state.selected_course {
+                    if self.selected_course != Some(index) {
                         self.show_course(index, window, cx);
                     }
-                } else {
-                    self.favorite_selected = None;
                 }
             }
-            Tab::Plaza => {
-                if let Some(key) = state.plaza_selected_course {
-                    if self.plaza_selected_course.as_deref() != Some(key.as_str()) {
-                        self.load_plaza_detail(key, window, cx);
-                    }
-                } else {
-                    self.plaza_selected_course = None;
-                    if self.plaza_courses.is_empty() {
-                        self.refresh_plaza(window, cx);
+            Tab::AllCourses => match state.catalog_open {
+                Some(key) => {
+                    if self.catalog_open.as_deref() != Some(key.as_str()) {
+                        self.open_catalog_course(key, window, cx);
                     }
                 }
-            }
+                None => {
+                    self.catalog_open = None;
+                    if !self.catalog_loaded {
+                        self.load_catalog(window, cx);
+                    }
+                }
+            },
             Tab::Settings => {}
         }
         cx.notify();
-    }
-
-    pub(crate) fn open_plaza(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_to(
-            NavState {
-                tab: Tab::Plaza,
-                selected_course: self.selected_course,
-                favorite_selected: self.favorite_selected.clone(),
-                plaza_selected_course: None,
-            },
-            window,
-            cx,
-        );
-        self.refresh_plaza(window, cx);
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2040,8 +1615,7 @@ impl AppState {
             NavState {
                 tab: Tab::Settings,
                 selected_course: self.selected_course,
-                favorite_selected: self.favorite_selected.clone(),
-                plaza_selected_course: self.plaza_selected_course.clone(),
+                catalog_open: self.catalog_open.clone(),
             },
             window,
             cx,
@@ -2055,137 +1629,78 @@ impl AppState {
         cx.notify();
     }
 
-    pub(crate) fn is_course_starred(&self, key: &str, name: &str) -> bool {
-        self.starred_courses.contains(key)
-            || self.starred_courses.contains(name.trim())
+    /// A course is hidden if its key or its exact name was marked
+    /// "不感兴趣".
+    pub(crate) fn is_course_hidden(&self, key: &str, name: &str) -> bool {
+        self.config.is_course_hidden(key, name)
     }
 
-    pub(crate) fn toggle_star_course(
-        &mut self,
-        key: String,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
-        let was_starred = self.is_course_starred(&key, &name);
-        self.starred_courses.remove(&key);
-        self.starred_courses.remove(name.trim());
-        if !was_starred {
-            self.starred_courses.insert(key.clone());
+    pub(crate) fn hide_course(&mut self, key: String, name: String, cx: &mut Context<Self>) {
+        if !self.is_course_hidden(&key, &name) {
+            self.config.hidden_courses.push(crate::config::HiddenCourse {
+                key,
+                name: name.trim().to_string(),
+            });
+            let _ = self.config.save();
         }
-        if self.favorite_selected.as_deref() == Some(key.as_str()) && was_starred {
-            self.favorite_selected = None;
+        if let Some(course) = self.selected_course().cloned() {
+            if self.is_course_hidden(&course.key(), &course.name) {
+                self.selected_course = None;
+                self.replays.clear();
+            }
         }
-        self.config.starred_courses = self.starred_courses.iter().cloned().collect();
-        let _ = self.config.save();
-        cx.notify();
-    }
-
-    pub(crate) fn open_favorite_course(
-        &mut self,
-        key: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(
-            NavState {
-                tab: Tab::Courses,
-                selected_course: self.selected_course,
-                favorite_selected: Some(key),
-                plaza_selected_course: None,
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn show_favorite(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        let needs_shares = !self
-            .favorite_shares
-            .iter()
-            .any(|share| share.course_key() == key);
-        self.favorite_selected = Some(key);
-        self.favorite_scroll = UniformListScrollHandle::new();
-        if needs_shares && !self.busy {
-            self.refresh_shares(window, cx);
+        if let Some(open) = self.catalog_open.clone() {
+            let name = self
+                .catalog
+                .iter()
+                .find(|course| course.key == open)
+                .map(|course| course.title.clone())
+                .unwrap_or_default();
+            if self.is_course_hidden(&open, &name) {
+                self.catalog_open = None;
+                self.catalog_replays.clear();
+            }
         }
-        cx.notify();
-    }
-
-    pub(crate) fn refresh_shares(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let backend = self.config.backend_url.clone();
-        self.busy = true;
         self.error = None;
-        self.status = "加载分享…".to_string();
-        cx.notify();
-        self.run_blocking(
-            window,
-            cx,
-            move || ShareClient::new(&backend)?.list(""),
-            |this, result, _window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(shares) => {
-                        this.favorite_shares = shares;
-                        this.error = None;
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("{error:#}"));
-                        this.status = "分享加载失败".to_string();
-                    }
-                }
-                cx.notify();
-            },
+        self.status = format!(
+            "已隐藏《{}》，可在设置里恢复 · 剩余 {} 门课程",
+            name.trim(),
+            self.visible_course_count()
         );
+        cx.notify();
     }
 
-    pub(crate) fn favorite_replays_for(&self, key: &str) -> Vec<Replay> {
-        let mut replays: Vec<Replay> = self
-            .favorite_shares
-            .iter()
-            .filter(|share| share.course_key() == key)
-            .map(|share| {
-                let kind = media::classify_media_url(&share.m3u8_url).to_string();
-                let quality = media::score_vod_url(&share.m3u8_url);
-                let candidate = MediaCandidate {
-                    url: share.m3u8_url.clone(),
-                    kind,
-                    label: "share".to_string(),
-                    quality,
-                    guid: share.guid.clone(),
-                };
-                Replay {
-                    course_id: share.course_id.clone(),
-                    course_name: share.course_name.clone(),
-                    replay_id: share.guid.clone(),
-                    sub_title: share.replay_title.clone(),
-                    lecturer: share.teacher.clone(),
-                    record_time: if share.record_time.is_empty() {
-                        share.record_date.clone()
-                    } else {
-                        share.record_time.clone()
-                    },
-                    page_url: String::new(),
-                    media: vec![candidate],
-                    guid: share.guid.clone(),
-                    ..Default::default()
-                }
+    /// The top course in the sidebar (newest term first), skipping hidden ones.
+    pub(crate) fn first_visible_course(&self) -> Option<usize> {
+        self.sidebar_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                crate::ui_courses::SidebarRow::Enrolled(index) => Some(index),
+                _ => None,
             })
-            .collect();
-        blackboard::sort_replays(&mut replays);
-        replays
+            .or_else(|| {
+                self.courses
+                    .iter()
+                    .position(|course| !self.is_course_hidden(&course.key(), &course.name))
+            })
     }
 
-    pub(crate) fn download_favorite_all(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let replays = self.favorite_replays_for(key);
-        self.download_many(replays, window, cx);
+    /// Enrolled courses left after removing the ones marked 不感兴趣.
+    pub(crate) fn visible_course_count(&self) -> usize {
+        self.courses
+            .iter()
+            .filter(|course| !self.is_course_hidden(&course.key(), &course.name))
+            .count()
+    }
+
+    pub(crate) fn unhide_course(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.config.hidden_courses.retain(|hidden| hidden.key != key);
+        let _ = self.config.save();
+        self.status = format!(
+            "已恢复 · 共 {} 门课程",
+            self.visible_course_count()
+        );
+        cx.notify();
     }
 
     pub(crate) fn toggle_term(&mut self, term: String, cx: &mut Context<Self>) {
@@ -2195,163 +1710,9 @@ impl AppState {
         cx.notify();
     }
 
-    pub(crate) fn select_plaza_course(
-        &mut self,
-        key: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(
-            NavState {
-                tab: Tab::Plaza,
-                selected_course: self.selected_course,
-                favorite_selected: self.favorite_selected.clone(),
-                plaza_selected_course: Some(key),
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn load_plaza_detail(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = Tab::Plaza;
-        self.plaza_selected_course = Some(key.clone());
-        self.plaza_detail_scroll = UniformListScrollHandle::new();
-        self.plaza_shares.clear();
-        self.plaza_detail_loading = true;
-        self.error = None;
-        let backend = self.config.backend_url.clone();
-        let group = self
-            .plaza_courses
-            .iter()
-            .find(|course| course.key == key)
-            .cloned();
-        cx.notify();
-        let Some(group) = group else {
-            self.plaza_detail_loading = false;
-            cx.notify();
-            return;
-        };
-        self.run_blocking(
-            window,
-            cx,
-            move || {
-                ShareClient::new(&backend)?
-                    .list_course_shares(&group.course_id, &group.course_name)
-            },
-            move |this, result, _window, cx| {
-                if this.plaza_selected_course.as_deref() != Some(key.as_str()) {
-                    return;
-                }
-                this.plaza_detail_loading = false;
-                match result {
-                    Ok(mut shares) => {
-                        shares.sort_by(|a, b| {
-                            let time = |share: &Share| {
-                                let raw = if share.record_time.is_empty() {
-                                    share.record_date.as_str()
-                                } else {
-                                    share.record_time.as_str()
-                                };
-                                crate::blackboard::sortable_time(raw)
-                            };
-                            time(b)
-                                .cmp(&time(a))
-                                .then_with(|| b.replay_title.cmp(&a.replay_title))
-                        });
-                        this.plaza_shares = shares;
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("加载课程回放失败：{error:#}"));
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    pub(crate) fn download_share(
-        &mut self,
-        share: Share,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if share.m3u8_url.is_empty() {
-            self.error = Some("这条分享没有媒体地址".to_string());
-            cx.notify();
-            return;
-        }
-        let replay = Self::replay_from_share(&share);
-        let backend = self.config.backend_url.clone();
-        let id = share.id.clone();
-        self.run_blocking(
-            window,
-            cx,
-            move || ShareClient::new(&backend)?.mark_download(&id),
-            |_this, _result, _window, _cx| {},
-        );
-        self.download_many(vec![replay], window, cx);
-    }
-
-    pub(crate) fn download_plaza_course(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.plaza_shares.is_empty() {
-            self.status = "该课程暂时没有可下载的回放".to_string();
-            cx.notify();
-            return;
-        }
-        let replays: Vec<Replay> = self.plaza_shares.iter().map(Self::replay_from_share).collect();
-        let backend = self.config.backend_url.clone();
-        let ids: Vec<String> = self
-            .plaza_shares
-            .iter()
-            .filter(|share| {
-                let replay = Self::replay_from_share(share);
-                !self.replay_downloaded(&replay)
-                    && !self.active_downloads.contains(&replay.identity())
-            })
-            .map(|share| share.id.clone())
-            .filter(|id| !id.is_empty())
-            .collect();
-        if !ids.is_empty() {
-            self.run_background(
-                cx,
-                move || {
-                    let client = ShareClient::new(&backend)?;
-                    for id in ids {
-                        let _ = client.mark_download(&id);
-                    }
-                    Ok::<(), anyhow::Error>(())
-                },
-                |_this, _result, _cx| {},
-            );
-        }
-        self.download_many(replays, window, cx);
-    }
-
     pub(crate) fn save_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let backend = self.backend_input.read(cx).value().trim().to_string();
         let download_dir = self.download_dir_input.read(cx).value().trim().to_string();
         let ffmpeg = self.ffmpeg_input.read(cx).value().trim().to_string();
-        match Url::parse(&backend) {
-            Ok(url)
-                if (url.scheme() == "http" || url.scheme() == "https")
-                    && url.host_str().is_some() => {}
-            Ok(_) => {
-                self.error = Some("后端地址必须是 http(s)://host[:port]".to_string());
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.error = Some(format!("后端地址无效：{error}"));
-                cx.notify();
-                return;
-            }
-        }
-        self.config.backend_url = backend;
         self.config.download_dir = download_dir;
         self.config.ffmpeg = ffmpeg;
         match self.config.save() {
@@ -2364,144 +1725,6 @@ impl AppState {
             }
         }
         cx.notify();
-    }
-
-    pub(crate) fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-        self.status = "已复制到剪贴板".to_string();
-        cx.notify();
-    }
-
-    /// "更新回放": look up the course's live schedule and publish lessons the
-    /// plaza is missing, then reload the course's replay list.
-    pub(crate) fn refresh_plaza_course(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.plaza_refreshing {
-            return;
-        }
-        let Some(key) = self.plaza_selected_course.clone() else {
-            return;
-        };
-        let Some(group) = self
-            .plaza_courses
-            .iter()
-            .find(|course| course.key == key)
-            .cloned()
-        else {
-            return;
-        };
-        let http = match self.http.clone() {
-            Some(http) => http,
-            None => match Http::new(AppConfig::cookie_path()) {
-                Ok(http) => http,
-                Err(error) => {
-                    self.error = Some(format!("{error:#}"));
-                    cx.notify();
-                    return;
-                }
-            },
-        };
-        let username = self.username.read(cx).value().trim().to_string();
-        let password = self.password.read(cx).value().to_string();
-        let uploader = if username.is_empty() {
-            "anonymous".to_string()
-        } else {
-            username.clone()
-        };
-        let backend = self.config.backend_url.clone();
-        let existing = self.plaza_shares.clone();
-        self.plaza_refreshing = true;
-        self.error = None;
-        self.status = format!("正在从学校查询《{}》的最新回放…", group.course_name);
-        cx.notify();
-        self.run_blocking(
-            window,
-            cx,
-            move || -> anyhow::Result<(Http, crate::plaza_refresh::RefreshOutcome)> {
-                let http = if crate::haoxue::session_valid(&http) {
-                    http
-                } else if username.is_empty() || password.is_empty() {
-                    anyhow::bail!("好学登录已失效：请先在登录页填写学号和密码");
-                } else {
-                    match auth::begin_haoxue_login(&username, &password, AppConfig::cookie_path())? {
-                        auth::LoginOutcome::Success(http) => http,
-                        auth::LoginOutcome::Verification(_) => anyhow::bail!(
-                            "好学登录需要验证码：请先在「课程」页完成好学登录后再更新"
-                        ),
-                        auth::LoginOutcome::Failed(message) => {
-                            anyhow::bail!("好学登录失败：{message}")
-                        }
-                    }
-                };
-                crate::haoxue::normalize_cookies(&http);
-                let outcome = crate::plaza_refresh::refresh_course(
-                    &http, &backend, &group, &existing, &uploader,
-                )?;
-                Ok((http, outcome))
-            },
-            move |this, result, window, cx| {
-                this.plaza_refreshing = false;
-                match result {
-                    Ok((http, outcome)) => {
-                        this.http = Some(http);
-                        this.status = if outcome.added > 0 {
-                            format!(
-                                "学校共有 {} 节回放，已补全 {} 节新回放",
-                                outcome.live, outcome.added
-                            )
-                        } else if outcome.live > 0 {
-                            format!("已是最新：学校共有 {} 节回放，广场都有了", outcome.live)
-                        } else {
-                            "学校那边暂时没有这门课的回放".to_string()
-                        };
-                        this.error = (!outcome.errors.is_empty()).then(|| {
-                            format!(
-                                "{} 节发布失败：\n{}",
-                                outcome.errors.len(),
-                                outcome.errors.join("\n")
-                            )
-                        });
-                        if outcome.added > 0 {
-                            if let Some(course) =
-                                this.plaza_courses.iter_mut().find(|course| course.key == key)
-                            {
-                                course.count += outcome.added;
-                            }
-                            if this.plaza_selected_course.as_deref() == Some(key.as_str()) {
-                                this.load_plaza_detail(key, window, cx);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        this.status = "更新回放失败".to_string();
-                        this.error = Some(format!("{error:#}"));
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn replay_from_share(share: &Share) -> Replay {
-        let kind = media::classify_media_url(&share.m3u8_url).to_string();
-        let candidate = MediaCandidate {
-            url: share.m3u8_url.clone(),
-            kind,
-            label: "广场".to_string(),
-            quality: media::score_vod_url(&share.m3u8_url),
-            guid: share.guid.clone(),
-        };
-        Replay {
-            course_id: share.course_id.clone(),
-            course_name: share.course_name.clone(),
-            replay_id: share.guid.clone(),
-            sub_title: share.replay_title.clone(),
-            lecturer: share.teacher.clone(),
-            record_time: share.record_date.clone(),
-            page_url: String::new(),
-            media: vec![candidate],
-            guid: share.guid.clone(),
-            ..Default::default()
-        }
     }
 
     pub(crate) fn selected_course(&self) -> Option<&Course> {

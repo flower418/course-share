@@ -3,3 +3,4 @@
 *.log
 /vendor/ffmpeg-minimal/
 /dist/
+.claude/settings.local.json

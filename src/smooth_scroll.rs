@@ -110,10 +110,6 @@ impl SmoothTarget {
         Self::Handle(handle.0.borrow().base_handle.clone())
     }
 
-    pub(crate) fn virtual_list(handle: &gpui_kit::base::VirtualListScrollHandle) -> Self {
-        Self::Handle(handle.as_ref().clone())
-    }
-
     pub(crate) fn offset_bounds(&self) -> (Pixels, Pixels) {
         match self {
             Self::Handle(handle) => {
@@ -185,21 +181,6 @@ impl AppState {
             self.smooth_pending = px(0.);
         }
         self.smooth_pending += amount;
-        self.start_smooth_scroll(cx);
-    }
-
-    pub(crate) fn scroll_target_to_top(
-        &mut self,
-        id: &'static str,
-        target: SmoothTarget,
-        cx: &mut Context<Self>,
-    ) {
-        let (current, _) = target.offset_bounds();
-        if current >= px(0.0) {
-            return;
-        }
-        self.smooth_target = Some((id, target));
-        self.smooth_pending = current;
         self.start_smooth_scroll(cx);
     }
 

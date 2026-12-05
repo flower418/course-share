@@ -1,7 +1,7 @@
 use crate::app::{AppState, SidebarSection, Tab};
 use crate::smooth_scroll::SmoothTarget;
 use crate::theme::tone;
-use crate::ui::{detail, title, BORDER, DANGER, MUTED, PANEL, PRIMARY, PRIMARY_SOFT, SUCCESS, TEXT};
+use crate::ui::{detail, title, BORDER, DANGER, MUTED, PANEL, PRIMARY_SOFT, SUCCESS, TEXT};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::Disableable as _;
@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 #[derive(Clone)]
-enum SidebarRow {
+pub(crate) enum SidebarRow {
     Section {
         section: SidebarSection,
         count: usize,
@@ -24,70 +24,42 @@ enum SidebarRow {
         collapsed: bool,
     },
     Enrolled(usize),
-    Favorite { key: String, name: String },
 }
 
 impl AppState {
     pub(crate) fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Courses => self.courses_view(window, cx).into_any_element(),
-            Tab::Plaza => self.plaza_view(window, cx).into_any_element(),
+            Tab::AllCourses => self.catalog_view(window, cx),
             Tab::Settings => self.settings_view(window, cx).into_any_element(),
         }
     }
 
     fn courses_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let right = if let Some(key) = &self.favorite_selected {
-            self.favorite_replay_list(key.clone(), window, cx).into_any_element()
-        } else {
-            self.replay_list(window, cx).into_any_element()
-        };
-        div().size_full().flex().child(right)
+        div()
+            .size_full()
+            .flex()
+            .child(self.replay_list(window, cx))
     }
 
-    fn favorite_courses(&self) -> Vec<(String, String, String)> {
-        let mut out: Vec<(String, String, String)> = Vec::new();
-        for share in &self.favorite_shares {
-            let key = share.course_key();
-            if self.is_course_starred(&key, &share.course_name)
-                && !out.iter().any(|(existing, _, _)| *existing == key)
-            {
-                out.push((key, share.course_name.clone(), share.term.clone()));
-            }
-        }
-        for course in &self.courses {
-            let key = course.key();
-            if self.is_course_starred(&key, &course.name)
-                && !out.iter().any(|(existing, _, _)| *existing == key)
-            {
-                out.push((key, course.name.clone(), course.term.clone()));
-            }
-        }
-        // Legacy shares without course_id use name:<name>; prefer the enrolled
-        // course's id-keyed entry when both refer to the same course.
-        let id_keyed_names: Vec<String> = out
-            .iter()
-            .filter(|(key, _, _)| key.starts_with("id:"))
-            .map(|(_, name, _)| name.clone())
-            .collect();
-        out.retain(|(key, name, _)| {
-            !key.starts_with("name:") || !id_keyed_names.contains(name)
-        });
-        out
-    }
-
-    fn sidebar_rows(&self) -> Vec<SidebarRow> {
+    pub(crate) fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let mut rows = Vec::new();
 
+        let visible: Vec<(usize, &crate::blackboard::Course)> = self
+            .courses
+            .iter()
+            .enumerate()
+            .filter(|(_, course)| !self.is_course_hidden(&course.key(), &course.name))
+            .collect();
         let courses_collapsed = self.collapsed_sections.contains("courses");
         rows.push(SidebarRow::Section {
             section: SidebarSection::Courses,
-            count: self.courses.len(),
+            count: visible.len(),
             collapsed: courses_collapsed,
         });
         if !courses_collapsed {
             let mut groups: Vec<(String, Vec<SidebarRow>)> = Vec::new();
-            for (index, course) in self.courses.iter().enumerate() {
+            for (index, course) in visible {
                 let term = if course.term.trim().is_empty() {
                     "未知学期".to_string()
                 } else {
@@ -113,41 +85,6 @@ impl AppState {
             }
         }
 
-        let favorites = self.favorite_courses();
-        let favorites_collapsed = self.collapsed_sections.contains("favorites");
-        rows.push(SidebarRow::Section {
-            section: SidebarSection::Favorites,
-            count: favorites.len(),
-            collapsed: favorites_collapsed,
-        });
-        if !favorites_collapsed {
-            let mut groups: Vec<(String, Vec<SidebarRow>)> = Vec::new();
-            for (key, name, term) in favorites {
-                let term = if term.trim().is_empty() {
-                    "未知学期".to_string()
-                } else {
-                    term
-                };
-                let row = SidebarRow::Favorite { key, name };
-                if let Some((_, rows)) = groups.iter_mut().find(|(t, _)| *t == term) {
-                    rows.push(row);
-                } else {
-                    groups.push((term, vec![row]));
-                }
-            }
-            groups.sort_by(|(a, _), (b, _)| term_order(b).cmp(&term_order(a)));
-            for (term, courses) in groups {
-                let collapsed = self.collapsed_terms.contains(&term);
-                rows.push(SidebarRow::Group {
-                    term: term.clone(),
-                    count: courses.len(),
-                    collapsed,
-                });
-                if !collapsed {
-                    rows.extend(courses);
-                }
-            }
-        }
         rows
     }
 
@@ -185,7 +122,7 @@ impl AppState {
             .bg(tone(PANEL))
             .border_r_1()
             .border_color(tone(BORDER))
-            .child(self.plaza_entry(cx))
+            .child(self.all_courses_entry(cx))
             .child(
                 div()
                     .flex()
@@ -200,39 +137,6 @@ impl AppState {
                     )),
             )
             .child(self.sidebar_footer(cx))
-    }
-
-    fn plaza_entry(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.tab == Tab::Plaza;
-        div()
-            .id("sidebar-plaza")
-            .h(px(40.0))
-            .flex_1()
-            .flex_none()
-            .px_4()
-            .m_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .rounded_sm()
-            .when(selected, |this| this.bg(tone(PRIMARY_SOFT)))
-            .when(!selected, |this| this.hover(|style| style.bg(tone(0xf1f5f9))))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_plaza(window, cx);
-            }))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected { tone(PRIMARY) } else { tone(TEXT) })
-                    .child("广场"),
-            )
-            .into_any_element()
     }
 
     fn sidebar_footer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -290,7 +194,6 @@ impl AppState {
                 let section = *section;
                 let label = match section {
                     SidebarSection::Courses => "我的课程",
-                    SidebarSection::Favorites => "关注",
                 };
                 div()
                     .id(ElementId::Name(format!("section-{label}").into()))
@@ -377,26 +280,14 @@ impl AppState {
                 let Some(course) = self.courses.get(course_index) else {
                     return div().into_any_element();
                 };
-                let selected = self.selected_course == Some(course_index);
+                let selected =
+                    self.tab == Tab::Courses && self.selected_course == Some(course_index);
                 self.course_row(
                     ElementId::Name(format!("course-{course_index}").into()),
                     course.name.clone(),
                     selected,
                     cx.listener(move |this, _, window, cx| {
                         this.select_course(course_index, window, cx);
-                    }),
-                )
-            }
-            SidebarRow::Favorite { key, name } => {
-                let favorite_key = key.clone();
-                let favorite_name = name.clone();
-                let selected = self.favorite_selected.as_deref() == Some(key.as_str());
-                self.course_row(
-                    ElementId::Name(format!("favorite-{key}").into()),
-                    favorite_name,
-                    selected,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_favorite_course(favorite_key.clone(), window, cx);
                     }),
                 )
             }
@@ -441,141 +332,7 @@ impl AppState {
             .into_any_element()
     }
 
-    fn favorite_replay_list(
-        &mut self,
-        key: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let replays = self.favorite_replays_for(&key);
-        let count = replays.len();
-        let pending_count = replays
-            .iter()
-            .filter(|replay| {
-                !self.replay_downloaded(replay) && !self.replay_in_progress(replay)
-            })
-            .count();
-        let name = self
-            .favorite_shares
-            .iter()
-            .find(|share| share.course_key() == key)
-            .map(|share| share.course_name.clone())
-            .unwrap_or_else(|| {
-                key.trim_start_matches("id:")
-                    .trim_start_matches("name:")
-                    .to_string()
-            });
-        let term = self
-            .favorite_shares
-            .iter()
-            .find(|share| share.course_key() == key && !share.term.is_empty())
-            .map(|share| share.term.clone())
-            .unwrap_or_default();
-        let teacher = self
-            .favorite_shares
-            .iter()
-            .find(|share| share.course_key() == key && !share.teacher.is_empty())
-            .map(|share| share.teacher.clone())
-            .unwrap_or_default();
-        let table = self.ensure_course_table(
-            window,
-            &format!("favorite:{key}"),
-            &replays,
-            cx,
-        );
-        let table_view = crate::replay_table::course_table_element(&table, cx);
-
-        let mut meta = Vec::new();
-        if !term.is_empty() {
-            meta.push(term);
-        }
-        if !teacher.is_empty() {
-            meta.push(teacher);
-        }
-        let mut title_block = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(title(name));
-        if !meta.is_empty() {
-            title_block = title_block.child(detail(meta.join(" · ")));
-        }
-        let name_for_download = self.favorite_selected.clone().unwrap_or_default();
-
-        div()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(80.0))
-                    .flex_none()
-                    .px_5()
-                    .py_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(tone(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(title_block)
-                            .child(detail(format!("{count} 条回放"))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("refresh-favorite")
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refresh_shares(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("download-favorite-all")
-                                    .label("下载全部")
-                                    .primary()
-                                    .disabled(pending_count == 0)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.download_favorite_all(&name_for_download, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .pt_4()
-                    .child(table_view),
-            )
-            .when(count == 0, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(detail(if self.busy {
-                            "正在加载收藏回放…"
-                        } else {
-                            "该收藏课程暂时没有可下载的回放。"
-                        })),
-                )
-            })
-    }
-
-    fn replay_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn replay_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(course) = self.selected_course().cloned() else {
             return div()
                 .flex_1()
@@ -583,33 +340,102 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(detail("请选择左侧课程"));
+                .child(detail("请选择左侧课程"))
+                .into_any_element();
         };
-        let replays = self.replays.clone();
-        let course_name = course.name.clone();
-        let term = course.term.clone();
-        let pending_count = replays
-            .iter()
-            .filter(|replay| {
-                !self.replay_downloaded(replay) && !self.replay_in_progress(replay)
-            })
-            .count();
-        let table = self.ensure_course_table(
+        self.replay_panel(
+            ReplayPanel {
+                table_key: format!("course:{}", course.id),
+                title: course.name.clone(),
+                subtitle: course.term.clone(),
+                hide_key: course.key(),
+                hide_name: course.name.clone(),
+                catalog: false,
+            },
             window,
-            &format!("course:{}", course.id),
-            &replays,
             cx,
-        );
+        )
+    }
+
+    /// The replay table of one course with its header buttons; shared by
+    /// 我的课程 and 全部课程.
+    pub(crate) fn replay_panel(
+        &mut self,
+        panel: ReplayPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let catalog = panel.catalog;
+        let replays: Vec<crate::blackboard::Replay> = self.current_replays().to_vec();
+        let (loading, loading_label) = if catalog {
+            (self.catalog_replays_loading, "正在从学校查询回放…".to_string())
+        } else {
+            (self.replays_loading, self.replays_loading_label.clone())
+        };
+        let table = self.ensure_course_table(window, &panel.table_key, &replays, cx);
         let table_view = crate::replay_table::course_table_element(&table, cx);
 
         let mut title_block = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(title(course_name));
-        if !term.is_empty() {
-            title_block = title_block.child(detail(term));
+            .min_w_0()
+            .child(title(panel.title.clone()));
+        if !panel.subtitle.is_empty() {
+            title_block = title_block.child(detail(panel.subtitle.clone()));
         }
+        let selected = replays
+            .iter()
+            .filter(|replay| self.selected_replays.contains(&replay.identity()))
+            .count();
+        let hide_key = panel.hide_key.clone();
+        let hide_name = panel.hide_name.clone();
+
+        let mut buttons = div().flex().items_center().gap_2().flex_none();
+        if catalog {
+            buttons = buttons.child(
+                Button::new("catalog-back")
+                    .label("返回列表")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_all_courses(window, cx);
+                    })),
+            );
+        }
+        buttons = buttons
+            .child(
+                Button::new("refresh-replays")
+                    .label("刷新")
+                    .disabled(loading)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if catalog {
+                            this.reload_catalog_course(window, cx);
+                        } else {
+                            this.refresh_replays(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("download-selected")
+                    .label(if selected > 0 {
+                        format!("下载选中 ({selected})")
+                    } else {
+                        "下载选中".to_string()
+                    })
+                    .primary()
+                    .disabled(selected == 0)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.download_selected_replays(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("hide-course")
+                    .label("不感兴趣")
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hide_course(hide_key.clone(), hide_name.clone(), cx);
+                    })),
+            );
 
         div()
             .flex_1()
@@ -626,37 +452,9 @@ impl AppState {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_4()
                     .child(title_block)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("refresh-replays")
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refresh_replays(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("download-all")
-                                    .label("下载全部")
-                                    .primary()
-                                    .disabled(pending_count == 0)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.download_all(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("share-course")
-                                    .label("发布到广场")
-                                    .disabled(self.busy || replays.is_empty())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.share_course(window, cx);
-                                    })),
-                            ),
-                    ),
+                    .child(buttons),
             )
             .child(
                 div()
@@ -667,7 +465,7 @@ impl AppState {
                     .pt_4()
                     .child(table_view),
             )
-            .when(self.replays_loading, |this| {
+            .when(loading, |this| {
                 this.child(
                     div()
                         .h(px(44.0))
@@ -677,10 +475,10 @@ impl AppState {
                         .justify_center()
                         .gap_2()
                         .child(Spinner::new().small())
-                        .child(detail(self.replays_loading_label.clone())),
+                        .child(detail(loading_label)),
                 )
             })
-            .when(!self.replays_loading && self.replays.is_empty(), |this| {
+            .when(!loading && replays.is_empty(), |this| {
                 this.child(
                     div()
                         .flex_1()
@@ -691,11 +489,25 @@ impl AppState {
                             div()
                                 .text_sm()
                                 .text_color(tone(DANGER))
-                                .child("没有解析到回放。"),
+                                .child(if catalog {
+                                    "这门课没有录播回放（教室可能没有开录像）。"
+                                } else {
+                                    "没有解析到回放。"
+                                }),
                         ),
                 )
             })
+            .into_any_element()
     }
+}
+
+pub(crate) struct ReplayPanel {
+    pub(crate) table_key: String,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) hide_key: String,
+    pub(crate) hide_name: String,
+    pub(crate) catalog: bool,
 }
 
 fn term_order(term: &str) -> (i32, i32) {

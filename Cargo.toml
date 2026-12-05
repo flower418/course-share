@@ -2,7 +2,7 @@
 name = "course-share"
 version = "0.3.0"
 edition = "2021"
-description = "PKU teaching-network replay browser and sharing plaza"
+description = "PKU teaching-network replay browser and downloader"
 license = "MIT"
 
 [features]
@@ -29,8 +29,6 @@ serde_json = "1"
 tiny_http = "0.12"
 url = "2"
 
-[build-dependencies]
-sha2 = "0.10"
 
 [profile.dev]
 opt-level = 1

@@ -2,7 +2,7 @@ use crate::app::AppState;
 use crate::theme::tone;
 use crate::ui::{detail, subtitle, title, DANGER, MUTED, SUCCESS};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Disableable as _, IconName};
+use gpui_component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, Context, IntoElement, Window};
 
@@ -11,7 +11,9 @@ impl AppState {
         let ffmpeg = crate::ffmpeg::locate(&self.ffmpeg_input.read(cx).value());
         let project_url = "https://github.com/flower418/course-share";
         div()
+            .id("settings-view")
             .size_full()
+            .overflow_y_scroll()
             .p_6()
             .child(title("设置").mb_2())
             .child(
@@ -51,14 +53,6 @@ impl AppState {
                     .child(
                         div()
                         .pl_4()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child("共享后端地址")
-                                .child(crate::ui::input_field(&self.backend_input, cx)),
-                        )
                         .child(
                             div()
                                 .flex()
@@ -104,6 +98,7 @@ impl AppState {
                         )
                     )
             )
+            .child(self.hidden_courses_section(cx))
             .child(
                 div()
                 .mb_8()
@@ -134,7 +129,7 @@ impl AppState {
                             .label(project_url)
                             .link()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(error) = crate::preview::open_browser(project_url) {
+                                if let Err(error) = crate::browser::open_browser(project_url) {
                                     this.error = Some(format!("{error:#}"));
                                     cx.notify();
                                 }
@@ -194,6 +189,37 @@ impl AppState {
                             .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
                     ),
             )
+    }
+
+    fn hidden_courses_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hidden = self.config.hidden_courses.clone();
+        let mut list = div().pl_4().flex().flex_col().gap_2();
+        if hidden.is_empty() {
+            list = list.child(detail("没有隐藏的课程。在课程页点“不感兴趣”即可隐藏。"));
+        }
+        for (index, course) in hidden.into_iter().enumerate() {
+            let key = course.key.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(course.name.clone())
+                    .child(
+                        Button::new(("unhide-course", index))
+                            .label("恢复")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.unhide_course(&key, cx);
+                            })),
+                    ),
+            );
+        }
+        div()
+            .mb_8()
+            .child(title("已隐藏的课程").mb_2())
+            .child(list)
     }
 
     fn theme_button(

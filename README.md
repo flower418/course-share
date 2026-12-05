@@ -2,13 +2,9 @@
 
 > Fork 自 [dfshfghj/course-share](https://github.com/dfshfghj/course-share)
 
-|课程广场|回放列表|
-| ---- | ---- |
-|![](.github/assets/ground.png)|![](.github/assets/replay_list.png)|
+![](.github/assets/replay_list.png)
 
-下载任意课程回放，包括教学网上隐藏的、想听但没有选课的（如果教室录像没有启动，那就没办法了）
-
-覆盖了近几个学期的所有回放，原则上你可以共享课程到广场，但现在已不主要依赖共享机制
+登录教学网，浏览自己课程的回放，勾选想要的几节一键下载（如果教室录像没有启动，那就没办法了）
 
 ## 使用
 

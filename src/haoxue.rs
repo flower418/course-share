@@ -128,14 +128,20 @@ fn collect_course_replays(
 
     // Most courses are fully covered by sub_list. Resolve media for those
     // entries first and only fall back to id scanning when needed.
-    for subject in subjects {
-        let Some(sub_id) = non_empty(value_string(subject, &["id", "sub_id", "subId"])) else {
-            continue;
-        };
+    let with_ids: Vec<(String, &Value)> = subjects
+        .iter()
+        .filter_map(|subject| {
+            non_empty(value_string(subject, &["id", "sub_id", "subId"])).map(|id| (id, subject))
+        })
+        .collect();
+    let fetched = crate::par::map_limit(&with_ids, 8, |(sub_id, _)| {
+        fetch_sub_detail(http, token, course_id, sub_id)
+    });
+    for ((sub_id, subject), fetched) in with_ids.into_iter().zip(fetched) {
         if let Ok(id) = sub_id.parse::<i64>() {
             visible_ids.push(id);
         }
-        let mut value = match fetch_sub_detail(http, token, course_id, &sub_id) {
+        let mut value = match fetched {
             Ok(value) if value.get("sub_id").is_some() || value.get("title").is_some() => value,
             _ if !media_candidates(subject).is_empty() => subject.clone(),
             _ => continue,
