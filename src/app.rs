@@ -119,6 +119,8 @@ pub struct AppState {
     pub(crate) catalog_college_select: Option<crate::ui_catalog::CatalogSelect>,
     /// Courses whose college / lesson count were read in the running sync.
     pub(crate) catalog_progress: Arc<std::sync::atomic::AtomicUsize>,
+    /// Latest courses from a running catalog sync, shown before it finishes.
+    pub(crate) catalog_snapshot: Arc<std::sync::Mutex<Option<Vec<crate::catalog::CachedCourse>>>>,
     pub(crate) replays_loading_label: String,
     pub(crate) pending_haoxue_course: Option<Course>,
     /// Replays ticked in the current course's table (by `Replay::identity`).
@@ -149,9 +151,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
-        // Nothing is downloading yet, so it is safe to move old replays out of
-        // the `_录播回放` subfolder.
-        media::flatten_legacy_dirs(&config.download_path());
         let credentials = crate::config::Credentials::load();
         let username = cx.new(|cx| {
             InputState::new(window, cx)
@@ -232,6 +231,7 @@ impl AppState {
             catalog_term_select: None,
             catalog_college_select: None,
             catalog_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            catalog_snapshot: Default::default(),
             replays_loading_label: "正在加载回放…".to_string(),
             pending_haoxue_course: None,
             selected_replays: HashSet::new(),

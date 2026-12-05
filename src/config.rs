@@ -112,11 +112,14 @@ impl AppConfig {
     }
 }
 
+/// Saved login. On macOS the password lives in the login Keychain and
+/// `credentials.json` keeps only the username; elsewhere both stay in the
+/// file (mode 0600).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
 }
 
@@ -126,18 +129,39 @@ impl Credentials {
     }
 
     pub fn load() -> Self {
-        fs::read_to_string(Self::path())
+        let mut creds: Self = fs::read_to_string(Self::path())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if creds.username.is_empty() {
+            return creds;
+        }
+        if keychain::SUPPORTED {
+            if creds.password.is_empty() {
+                creds.password = keychain::get(&creds.username).unwrap_or_default();
+            } else {
+                // Written by an older version: move the password into the
+                // Keychain and drop it from the file.
+                let _ = creds.save();
+            }
+        }
+        creds
     }
 
     pub fn save(&self) -> Result<()> {
+        let mut stored = self.clone();
+        if keychain::SUPPORTED && !self.username.is_empty() {
+            if let Some(previous) = Self::stored_username().filter(|name| *name != self.username) {
+                keychain::delete(&previous);
+            }
+            keychain::set(&self.username, &self.password)?;
+            stored.password.clear();
+        }
         let path = Self::path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        let data = serde_json::to_vec_pretty(self)?;
+        let data = serde_json::to_vec_pretty(&stored)?;
         fs::write(&path, data).with_context(|| format!("write {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -148,8 +172,59 @@ impl Credentials {
     }
 
     pub fn clear() {
+        if keychain::SUPPORTED {
+            if let Some(username) = Self::stored_username() {
+                keychain::delete(&username);
+            }
+        }
         let _ = fs::remove_file(Self::path());
     }
+
+    fn stored_username() -> Option<String> {
+        let text = fs::read_to_string(Self::path()).ok()?;
+        let creds: Self = serde_json::from_str(&text).ok()?;
+        Some(creds.username).filter(|name| !name.is_empty())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod keychain {
+    use anyhow::{Context, Result};
+    use security_framework::passwords;
+
+    pub const SUPPORTED: bool = true;
+    const SERVICE: &str = "course-share";
+
+    pub fn get(account: &str) -> Option<String> {
+        let bytes = passwords::get_generic_password(SERVICE, account).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    pub fn set(account: &str, password: &str) -> Result<()> {
+        passwords::set_generic_password(SERVICE, account, password.as_bytes())
+            .context("保存密码到钥匙串失败")
+    }
+
+    pub fn delete(account: &str) {
+        let _ = passwords::delete_generic_password(SERVICE, account);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod keychain {
+    use anyhow::Result;
+
+    pub const SUPPORTED: bool = false;
+
+    pub fn get(_account: &str) -> Option<String> {
+        None
+    }
+
+    pub fn set(_account: &str, _password: &str) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn delete(_account: &str) {}
 }
 
 fn shellexpand_home(value: &str) -> String {

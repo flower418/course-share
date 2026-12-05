@@ -291,30 +291,6 @@ pub fn course_dir(root: &std::path::Path, course_name: &str) -> PathBuf {
     root.join(sanitize_filename(course_name))
 }
 
-/// Older versions saved into `<course>/_录播回放`. Move those files up into the
-/// course folder (never overwriting) and drop the folder once it is empty.
-/// Only call this while no download is running.
-pub fn flatten_legacy_dirs(root: &std::path::Path) {
-    const LEGACY: &str = "_录播回放";
-    let Ok(courses) = std::fs::read_dir(root) else {
-        return;
-    };
-    for course in courses.flatten() {
-        let legacy = course.path().join(LEGACY);
-        let Ok(entries) = std::fs::read_dir(&legacy) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let target = course.path().join(entry.file_name());
-            if !target.exists() {
-                let _ = std::fs::rename(entry.path(), target);
-            }
-        }
-        let _ = std::fs::remove_file(legacy.join(".DS_Store"));
-        let _ = std::fs::remove_dir(&legacy);
-    }
-}
-
 pub fn output_path(dir: &std::path::Path, course: &str, sub_title: &str, lecturer: &str) -> PathBuf {
     let mut parts = vec![course.to_string()];
     if !sub_title.is_empty() {
@@ -442,35 +418,6 @@ pub fn format_time(seconds: f64) -> String {
         seconds % 3600 / 60,
         seconds % 60
     )
-}
-
-#[cfg(test)]
-mod legacy_dir_tests {
-    use super::*;
-
-    #[test]
-    fn flattens_legacy_replay_folder_without_overwriting() {
-        let root = std::env::temp_dir().join(format!("course-share-flatten-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let legacy = root.join("复变函数").join("_录播回放");
-        std::fs::create_dir_all(legacy.join("b.mp4.segments")).unwrap();
-        std::fs::write(legacy.join("a.mp4"), "old").unwrap();
-        std::fs::write(legacy.join("c.mp4"), "legacy").unwrap();
-        std::fs::write(root.join("复变函数").join("c.mp4"), "kept").unwrap();
-
-        flatten_legacy_dirs(&root);
-
-        let course = root.join("复变函数");
-        assert_eq!(std::fs::read_to_string(course.join("a.mp4")).unwrap(), "old");
-        assert!(course.join("b.mp4.segments").is_dir());
-        assert_eq!(std::fs::read_to_string(course.join("c.mp4")).unwrap(), "kept");
-        // The conflicting file stays behind, so the legacy folder is kept.
-        assert!(legacy.join("c.mp4").exists());
-        std::fs::remove_file(legacy.join("c.mp4")).unwrap();
-        flatten_legacy_dirs(&root);
-        assert!(!legacy.exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
 #[cfg(test)]

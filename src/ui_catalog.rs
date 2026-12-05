@@ -124,9 +124,8 @@ impl AppState {
                     .map(|file| (file.courses, file.updated_at))
                     .unwrap_or_default();
                 let incomplete = courses.iter().any(|course| course.overview_at == 0);
-                this.catalog = catalog::group_courses(&courses);
+                this.apply_catalog_courses(&courses, window, cx);
                 this.catalog_synced_at = updated_at;
-                this.rebuild_catalog_selects(window, cx);
                 let current = term == crate::cli::current_term();
                 let stale = catalog::now_secs() - updated_at > CATALOG_STALE_SECS;
                 if courses.is_empty() {
@@ -165,17 +164,27 @@ impl AppState {
             DaySync::Full => format!("正在读取 {} 的全部课程…", catalog::term_label(&term)),
             _ => "正在更新全部课程…".to_string(),
         };
-        // Repaint the progress counter while the sync runs.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(500)).await;
-            let syncing = this
-                .update(cx, |this, cx| {
-                    cx.notify();
-                    this.catalog_syncing
-                })
-                .unwrap_or(false);
-            if !syncing {
-                break;
+        let snapshot = self.catalog_snapshot.clone();
+        snapshot.lock().unwrap().take();
+        // Repaint the progress counter while the sync runs, and show courses
+        // as they arrive instead of only at the end.
+        cx.spawn_in(window, {
+            let term = term.clone();
+            async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let syncing = this
+                    .update_in(cx, |this, window, cx| {
+                        let partial = this.catalog_snapshot.lock().unwrap().take();
+                        if let Some(courses) = partial.filter(|_| this.catalog_term == term) {
+                            this.apply_catalog_courses(&courses, window, cx);
+                        }
+                        cx.notify();
+                        this.catalog_syncing
+                    })
+                    .unwrap_or(false);
+                if !syncing {
+                    break;
+                }
             }
         })
         .detach();
@@ -190,6 +199,9 @@ impl AppState {
                     let cached = catalog::load_cache_file(&term)
                         .map(|file| file.courses)
                         .unwrap_or_default();
+                    let publish = |courses: &[catalog::CachedCourse]| {
+                        *snapshot.lock().unwrap() = Some(courses.to_vec());
+                    };
                     let mut courses = match days {
                         DaySync::Skip => cached,
                         DaySync::Recent => {
@@ -198,8 +210,9 @@ impl AppState {
                         DaySync::Full => catalog::sync_term(&http, &term, cached, None)?,
                     };
                     // Lesson counts of the running term grow every week.
+                    publish(&courses);
                     let refresh = current.then_some(CATALOG_STALE_SECS);
-                    catalog::enrich_overview(&http, &term, &mut courses, refresh, &progress);
+                    catalog::enrich_overview(&http, &term, &mut courses, refresh, &progress, &publish);
                     anyhow::Ok((http, courses))
                 }
             },
@@ -214,9 +227,9 @@ impl AppState {
                 match result {
                     Ok((http, courses)) => {
                         this.http = Some(http);
-                        this.catalog = catalog::group_courses(&courses);
+                        this.catalog_snapshot.lock().unwrap().take();
+                        this.apply_catalog_courses(&courses, window, cx);
                         this.catalog_synced_at = catalog::now_secs();
-                        this.rebuild_catalog_selects(window, cx);
                         this.status = format!("全部课程 {} 门", this.visible_catalog_count());
                     }
                     Err(error) => {
@@ -227,6 +240,27 @@ impl AppState {
                 cx.notify();
             },
         );
+    }
+
+    /// Show `courses` as the catalog. The pickers are rebuilt only when the
+    /// set of colleges changed, so an open dropdown survives partial updates.
+    fn apply_catalog_courses(
+        &mut self,
+        courses: &[catalog::CachedCourse],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let colleges = |catalog: &[CatalogCourse]| {
+            catalog
+                .iter()
+                .map(|course| course.college.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = colleges(&self.catalog);
+        self.catalog = catalog::group_courses(courses);
+        if self.catalog_term_select.is_none() || colleges(&self.catalog) != before {
+            self.rebuild_catalog_selects(window, cx);
+        }
     }
 
     pub(crate) fn set_catalog_term(&mut self, term: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,13 +379,33 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.tab = Tab::AllCourses;
-        self.catalog_open = Some(key);
+        self.catalog_open = Some(key.clone());
         self.catalog_replays.clear();
         self.selected_replays.clear();
-        self.reload_catalog_course(window, cx);
+        self.error = None;
+        // Lessons seen before show at once; ask the school only when they
+        // may have changed since.
+        if let Some(cached) = catalog::cached_replays(&self.catalog_term, &key) {
+            self.catalog_replays = cached.replays;
+            if catalog::replays_fresh(&self.catalog_term, cached.fetched_at) {
+                cx.notify();
+                return;
+            }
+            self.fetch_catalog_replays(true, window, cx);
+            return;
+        }
+        self.fetch_catalog_replays(false, window, cx);
     }
 
+    /// 刷新: always ask the school.
     pub(crate) fn reload_catalog_course(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_catalog_replays(false, window, cx);
+    }
+
+    /// Load the open course's replays from the school and cache them. A
+    /// `quiet` fetch refreshes replays already on screen: no spinner, and a
+    /// failure keeps what is shown.
+    fn fetch_catalog_replays(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.catalog_open.clone() else {
             return;
         };
@@ -365,38 +419,50 @@ impl AppState {
         let http = match self.online_http() {
             Ok(http) => http,
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                if !quiet {
+                    self.error = Some(format!("{error:#}"));
+                }
                 cx.notify();
                 return;
             }
         };
         let (username, password) = self.saved_login(cx);
-        self.catalog_replays_loading = true;
-        self.error = None;
+        if !quiet {
+            self.catalog_replays_loading = true;
+            self.error = None;
+        }
         cx.notify();
         let ids = course.ids.clone();
+        let term = self.catalog_term.clone();
         self.run_blocking(
             window,
             cx,
-            move || {
-                let http = catalog::ensure_online_session(http, &username, &password)?;
-                let replays = catalog::course_replays(&http, &ids)?;
-                anyhow::Ok((http, replays))
+            {
+                let key = key.clone();
+                move || {
+                    let http = catalog::ensure_online_session(http, &username, &password)?;
+                    let replays = catalog::course_replays(&http, &ids)?;
+                    catalog::store_replays(&term, &key, &replays);
+                    anyhow::Ok((http, replays))
+                }
             },
             move |this, result, _window, cx| {
                 if this.catalog_open.as_deref() != Some(key.as_str()) {
                     return;
                 }
-                this.catalog_replays_loading = false;
+                if !quiet {
+                    this.catalog_replays_loading = false;
+                }
                 match result {
                     Ok((http, replays)) => {
                         this.http = Some(http);
                         this.status = format!("《{}》{} 节回放", course.title, replays.len());
                         this.catalog_replays = replays;
                     }
-                    Err(error) => {
+                    Err(error) if !quiet => {
                         this.error = Some(format!("加载回放失败：{error:#}"));
                     }
+                    Err(_) => {}
                 }
                 cx.notify();
             },

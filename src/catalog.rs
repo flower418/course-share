@@ -322,6 +322,7 @@ pub(crate) fn enrich_overview(
     courses: &mut Vec<CachedCourse>,
     refresh_older_than: Option<i64>,
     progress: &std::sync::atomic::AtomicUsize,
+    on_chunk: &dyn Fn(&[CachedCourse]),
 ) -> usize {
     let now = now_secs();
     let todo: Vec<String> = courses
@@ -359,6 +360,7 @@ pub(crate) fn enrich_overview(
             course.overview_at = now_secs();
         }
         let _ = save_cache(term, courses);
+        on_chunk(courses);
     }
     todo.len()
 }
@@ -499,6 +501,76 @@ pub(crate) fn course_replays(http: &Http, ids: &[String]) -> Result<Vec<Replay>>
     Ok(replays)
 }
 
+/// Replays of catalog courses opened before, per term, so reopening a course
+/// shows its lessons at once.
+#[derive(Default, Serialize, Deserialize)]
+struct ReplayCacheFile {
+    #[serde(default)]
+    courses: HashMap<String, CachedReplays>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CachedReplays {
+    pub(crate) fetched_at: i64,
+    pub(crate) replays: Vec<Replay>,
+}
+
+/// Courses kept per term; the least recently fetched are dropped first.
+const REPLAY_CACHE_LIMIT: usize = 150;
+
+fn replay_cache_path(term: &str) -> PathBuf {
+    AppConfig::data_dir().join(format!("catalog-replays-{term}.json"))
+}
+
+fn load_replay_cache(term: &str) -> ReplayCacheFile {
+    fs::read_to_string(replay_cache_path(term))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn cached_replays(term: &str, key: &str) -> Option<CachedReplays> {
+    load_replay_cache(term).courses.remove(key)
+}
+
+pub(crate) fn store_replays(term: &str, key: &str, replays: &[Replay]) {
+    let mut cache = load_replay_cache(term);
+    cache.courses.insert(
+        key.to_string(),
+        CachedReplays {
+            fetched_at: now_secs(),
+            replays: replays.to_vec(),
+        },
+    );
+    if cache.courses.len() > REPLAY_CACHE_LIMIT {
+        let mut ages: Vec<(i64, String)> = cache
+            .courses
+            .iter()
+            .map(|(key, entry)| (entry.fetched_at, key.clone()))
+            .collect();
+        ages.sort();
+        for (_, key) in ages.iter().take(cache.courses.len() - REPLAY_CACHE_LIMIT) {
+            cache.courses.remove(key);
+        }
+    }
+    let path = replay_cache_path(term);
+    let Ok(data) = serde_json::to_vec(&cache) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("json.tmp");
+    if fs::write(&temporary, data).and_then(|_| fs::rename(&temporary, &path)).is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+/// Whether cached replays can be shown without asking the school again: the
+/// running term gains lessons every week, past terms no longer change.
+pub(crate) fn replays_fresh(term: &str, fetched_at: i64) -> bool {
+    let max_age = if term == cli::current_term() { 30 * 60 } else { 7 * 24 * 3600 };
+    now_secs() - fetched_at < max_age
+}
+
 /// The onlineroomse token comes from the Haoxue login; log in again with the
 /// saved credentials when it has expired.
 pub(crate) fn ensure_online_session(http: Http, username: &str, password: &str) -> Result<Http> {
@@ -605,7 +677,7 @@ mod tests {
             .collect();
         let progress = std::sync::atomic::AtomicUsize::new(0);
         let started = std::time::Instant::now();
-        enrich_overview(&http, "test-only", &mut sample, None, &progress);
+        enrich_overview(&http, "test-only", &mut sample, None, &progress, &|_| {});
         for course in &sample {
             println!(
                 "overview {} {} type={} college={} lessons={}",
