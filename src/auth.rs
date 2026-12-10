@@ -75,6 +75,7 @@ pub struct PendingLogin {
     redirect_url: String,
     username: String,
     encrypted_password: String,
+    key_version: String,
     codes: Codes,
     pub challenge: LoginChallenge,
 }
@@ -112,7 +113,7 @@ pub fn begin_login(
         ));
     }
 
-    let (appid, redirect_url, encrypted_password) =
+    let (appid, redirect_url, encrypted_password, key_version) =
         prepare_iaaa(&http, &page, password, DEFAULT_CALLBACK, false)?;
     let pending = PendingLogin {
         http,
@@ -121,6 +122,7 @@ pub fn begin_login(
         redirect_url,
         username: username.to_string(),
         encrypted_password,
+        key_version,
         codes: Codes::default(),
         challenge: LoginChallenge {
             kind: VerificationKind::Captcha,
@@ -187,7 +189,7 @@ pub fn begin_haoxue_login(
                 .to_string(),
         ));
     }
-    let (appid, redirect_url, encrypted_password) =
+    let (appid, redirect_url, encrypted_password, key_version) =
         prepare_iaaa(&http, &page, password, PASSPORT_CALLBACK, true)?;
     let pending = PendingLogin {
         http,
@@ -196,6 +198,7 @@ pub fn begin_haoxue_login(
         redirect_url,
         username: username.to_string(),
         encrypted_password,
+        key_version,
         codes: Codes::default(),
         challenge: LoginChallenge {
             kind: VerificationKind::Captcha,
@@ -338,7 +341,7 @@ fn prepare_iaaa(
     password: &str,
     default_redirect: &str,
     force_oauth: bool,
-) -> Result<(String, String, String)> {
+) -> Result<(String, String, String, String)> {
     let hidden = hidden_inputs(&page.body);
     let mut appid = get_ci(&hidden, "appID")
         .or_else(|| get_ci(&hidden, "appid"))
@@ -387,8 +390,8 @@ fn prepare_iaaa(
     if redirect_url.is_empty() {
         redirect_url = default_redirect.to_string();
     }
-    let encrypted_password = rsa_encrypt_password(http, password)?;
-    Ok((appid, redirect_url, encrypted_password))
+    let (encrypted_password, key_version) = rsa_encrypt_password(http, password)?;
+    Ok((appid, redirect_url, encrypted_password, key_version))
 }
 
 fn submit_pending(mut pending: PendingLogin) -> Result<LoginOutcome> {
@@ -397,6 +400,7 @@ fn submit_pending(mut pending: PendingLogin) -> Result<LoginOutcome> {
         ("appid".to_string(), pending.appid.clone()),
         ("userName".to_string(), pending.username.clone()),
         ("password".to_string(), pending.encrypted_password.clone()),
+        ("keyVersion".to_string(), pending.key_version.clone()),
         ("randCode".to_string(), pending.codes.rand.clone()),
         ("smsCode".to_string(), pending.codes.sms.clone()),
         ("otpCode".to_string(), pending.codes.otp.clone()),
@@ -621,7 +625,10 @@ fn login_error_message(body: &str) -> String {
     }
 }
 
-fn rsa_encrypt_password(http: &Http, password: &str) -> Result<String> {
+/// Encrypt the password with IAAA's current public key. Returns the
+/// ciphertext and the key's version, which `oauthlogin.do` needs as
+/// `keyVersion` to pick the matching private key (the key rotates).
+fn rsa_encrypt_password(http: &Http, password: &str) -> Result<(String, String)> {
     let url = format!("{IAAA_BASE}/getPublicKey.do");
     let response = http
         .get_with_headers(&url, &[("X-Requested-With", "XMLHttpRequest")])
@@ -636,6 +643,7 @@ fn rsa_encrypt_password(http: &Http, password: &str) -> Result<String> {
     let key = json_string(&body, "key")
         .or_else(|| extract_quoted(&body, "key"))
         .ok_or_else(|| anyhow!("IAAA 公钥响应中没有 key 字段"))?;
+    let key_version = key_version(&body);
     let pem = if key.contains("BEGIN PUBLIC KEY") {
         key
     } else {
@@ -645,7 +653,23 @@ fn rsa_encrypt_password(http: &Http, password: &str) -> Result<String> {
     let encrypted = public_key
         .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, password.as_bytes())
         .context("RSA 加密密码")?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(encrypted),
+        key_version,
+    ))
+}
+
+/// The `version` of a getPublicKey.do response, string or number; empty
+/// when the server does not send one.
+fn key_version(body: &str) -> String {
+    match serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("version").cloned())
+    {
+        Some(Value::String(version)) => version,
+        Some(Value::Number(version)) => version.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn hidden_inputs(html: &str) -> HashMap<String, String> {
@@ -747,6 +771,13 @@ mod tests {
     }
 
     #[test]
+    fn reads_public_key_version() {
+        assert_eq!(key_version(r#"{"success":true,"key":"k","version":"202612"}"#), "202612");
+        assert_eq!(key_version(r#"{"success":true,"key":"k","version":202612}"#), "202612");
+        assert_eq!(key_version(r#"{"success":true,"key":"k"}"#), "");
+    }
+
+    #[test]
     fn extracts_token_from_json_and_script() {
         assert_eq!(
             extract_token(r#"{"success":true,"token":"abc.def.ghi"}"#).unwrap(),
@@ -775,7 +806,7 @@ mod tests {
         let sso = http.get_follow(SSO_LOGIN_URL, 15).unwrap();
         assert!(sso.is_success());
         assert!(sso.body.contains("iaaa/oauth.jsp"));
-        let (appid, redirect, encrypted) =
+        let (appid, redirect, encrypted, _key_version) =
             prepare_iaaa(&http, &sso, "dummy-password", DEFAULT_CALLBACK, false).unwrap();
         assert_eq!(appid, "blackboard");
         assert!(redirect.contains("campusLogin"));
@@ -796,7 +827,7 @@ mod tests {
             .unwrap();
         assert!(page.is_success());
         assert!(page.body.contains("iaaa/oauth.jsp"));
-        let (appid, redirect, encrypted) =
+        let (appid, redirect, encrypted, _key_version) =
             prepare_iaaa(&http, &page, "dummy-password", PASSPORT_CALLBACK, true).unwrap();
         assert_eq!(appid, "resource");
         assert!(redirect.contains("passport.pku.edu.cn"));
