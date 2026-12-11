@@ -88,6 +88,11 @@ impl CookieJar {
         self.records.clear();
     }
 
+    /// Drop every cookie with one of these names, whatever its domain.
+    pub fn remove(&mut self, names: &[&str]) {
+        self.records.retain(|cookie| !names.contains(&cookie.name.as_str()));
+    }
+
     pub fn cookie_header(&mut self, url: &Url) -> Option<String> {
         self.prune();
         let host = url.host_str()?.to_ascii_lowercase();

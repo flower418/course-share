@@ -181,6 +181,14 @@ impl AppState {
                 div()
                     .flex()
                     .justify_center()
+                    .gap_3()
+                    .child(
+                        Button::new("relogin-settings")
+                            .label("重新登录")
+                            .w_32()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.relogin(window, cx))),
+                    )
                     .child(
                         Button::new("logout-settings")
                             .label("退出登录")

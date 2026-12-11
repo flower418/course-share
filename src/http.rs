@@ -87,6 +87,12 @@ impl Http {
         jar.save(&self.cookie_path)
     }
 
+    pub fn remove_cookies(&self, names: &[&str]) -> Result<()> {
+        let mut jar = self.jar.lock().map_err(|_| anyhow!("cookie store poisoned"))?;
+        jar.remove(names);
+        jar.save(&self.cookie_path)
+    }
+
     pub fn save_cookies(&self) -> Result<()> {
         let jar = self.jar.lock().map_err(|_| anyhow!("cookie store poisoned"))?;
         jar.save(&self.cookie_path)

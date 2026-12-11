@@ -146,24 +146,23 @@ pub fn begin_haoxue_login(
         return Ok(LoginOutcome::Success(http));
     }
 
-    // Do not follow redirects here. When the teaching-network/IAAA session is
-    // already valid, passport answers this entry with a 302 that sets
-    // _token/_token2; following it bounces between "/" and the login page.
-    let response = http
-        .get_with_headers(crate::haoxue::LOGIN_ENTRY, &[])
-        .context("打开好学 passport 登录页")?;
-    let status = response.status().as_u16();
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = response.text().context("读取好学 passport 登录页")?;
+    let (mut status, mut location, mut body) = open_passport_entry(&http)?;
     if crate::haoxue::session_valid(&http) {
         crate::haoxue::normalize_cookies(&http);
         let _ = http.save_cookies();
         return Ok(LoginOutcome::Success(http));
+    }
+    if !body.contains("iaaa/oauth.jsp") && http.cookie_value("_token").is_some() {
+        // An expired _token still makes passport answer "already logged in"
+        // (302 to "/") instead of showing the IAAA form. Forget the stale
+        // tokens and ask again.
+        let _ = http.remove_cookies(&["_token", "_token2"]);
+        (status, location, body) = open_passport_entry(&http)?;
+        if crate::haoxue::session_valid(&http) {
+            crate::haoxue::normalize_cookies(&http);
+            let _ = http.save_cookies();
+            return Ok(LoginOutcome::Success(http));
+        }
     }
     if !body.contains("iaaa/oauth.jsp") {
         return Ok(LoginOutcome::Failed(format!(
@@ -502,6 +501,26 @@ fn submit_pending(mut pending: PendingLogin) -> Result<LoginOutcome> {
     }
 
     Ok(LoginOutcome::Failed(login_error_message(&body)))
+}
+
+/// GET the Haoxue passport login entry: (status, Location, body).
+///
+/// Do not follow redirects here. When the teaching-network/IAAA session is
+/// already valid, passport answers this entry with a 302 that sets
+/// _token/_token2; following it bounces between "/" and the login page.
+fn open_passport_entry(http: &Http) -> Result<(u16, String, String)> {
+    let response = http
+        .get_with_headers(crate::haoxue::LOGIN_ENTRY, &[])
+        .context("打开好学 passport 登录页")?;
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = response.text().context("读取好学 passport 登录页")?;
+    Ok((status, location, body))
 }
 
 fn append_token(target: &str, token: &str) -> Result<Url> {

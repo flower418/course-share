@@ -344,6 +344,22 @@ impl AppState {
                                     .collect::<String>(),
                             ),
                     )
+                    .when(
+                        self.error.as_deref().is_some_and(is_session_error),
+                        |this| {
+                            this.child(
+                                Button::new("relogin-footer")
+                                    .label("重新登录")
+                                    .small()
+                                    .warning()
+                                    .flex_none()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.relogin(window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(detail(summary).flex_none()),
             )
             .when(!self.download_tasks.is_empty(), |this| {
@@ -655,4 +671,12 @@ impl AppState {
             )
             .into_any_element()
     }
+}
+
+/// Whether an error shown in the footer means the school session is gone,
+/// so offering "重新登录" right there helps.
+fn is_session_error(error: &str) -> bool {
+    ["登录", "会话", "_token", "请求用户接口错误", "未登录", "过期", "IAAA", "passport"]
+        .iter()
+        .any(|needle| error.contains(needle))
 }

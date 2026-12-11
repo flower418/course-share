@@ -220,8 +220,8 @@ pub fn run() -> Result<()> {
 /// then the course's schedule detail (which already contains `sub_content`).
 fn run_online(options: &Options) -> Result<()> {
     let mut http = Http::new(AppConfig::cookie_path()).context("初始化 Cookie 存储")?;
-    if http.cookie_value("_token").is_none() {
-        println!("==> 当前没有 _token，尝试好学登录...");
+    if !haoxue::session_valid(&http) {
+        println!("==> 好学会话无效或已过期，尝试好学登录...");
         http = login_haoxue()?;
     }
     if http.cookie_value("_token").is_none() {

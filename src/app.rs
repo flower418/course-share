@@ -783,10 +783,35 @@ impl AppState {
     }
 
     pub(crate) fn logout(&mut self, cx: &mut Context<Self>) {
-        if let Some(http) = &self.http {
-            let _ = http.clear_cookies();
-        }
         crate::config::Credentials::clear();
+        self.reset_session();
+        self.status = "已退出登录".to_string();
+        cx.notify();
+    }
+
+    /// Throw away the school session (cookies, loaded courses) but keep the
+    /// saved account, then log in again with it. For when the session has
+    /// expired and the automatic re-login cannot recover.
+    pub(crate) fn relogin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.reset_session();
+        self.status = "正在重新登录…".to_string();
+        self.start_login(window, cx);
+    }
+
+    fn reset_session(&mut self) {
+        match &self.http {
+            Some(http) => {
+                let _ = http.clear_cookies();
+            }
+            None => {
+                if let Ok(http) = Http::new(AppConfig::cookie_path()) {
+                    let _ = http.clear_cookies();
+                }
+            }
+        }
         self.http = None;
         self.courses.clear();
         self.replays.clear();
@@ -802,9 +827,7 @@ impl AppState {
         self.captcha_path = None;
         self.replays_loading = false;
         self.replays_loading_label = "正在加载回放…".to_string();
-        self.status = "已退出登录".to_string();
         self.error = None;
-        cx.notify();
     }
 
     fn load_courses(&mut self, window: &mut Window, cx: &mut Context<Self>) {

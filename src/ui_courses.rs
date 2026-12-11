@@ -167,7 +167,23 @@ impl AppState {
                     .child(detail(if logged_in { "已登录" } else { "未登录" })),
             )
             .child(
-                {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(logged_in, |this| {
+                        this.child(
+                            Button::new("sidebar-relogin")
+                                .label(if self.busy { "登录中…" } else { "重新登录" })
+                                .ghost()
+                                .small()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.relogin(window, cx);
+                                })),
+                        )
+                    })
+                    .child({
                     let button = Button::new("sidebar-settings")
                         .icon(IconName::Settings)
                         .accessibility_label("设置");
@@ -179,7 +195,7 @@ impl AppState {
                     button.on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings(window, cx);
                     }))
-                },
+                }),
             )
             .into_any_element()
     }
@@ -489,7 +505,9 @@ impl AppState {
                             div()
                                 .text_sm()
                                 .text_color(tone(DANGER))
-                                .child(if catalog {
+                                .child(if self.error.is_some() {
+                                    "回放没有加载出来，原因见底部提示。"
+                                } else if catalog {
                                     "这门课没有录播回放（教室可能没有开录像）。"
                                 } else {
                                     "没有解析到回放。"
